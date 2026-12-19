@@ -1,0 +1,18 @@
+name: Orca 2.5.0 clean Windows x64 QA
+on:
+  push:
+    branches: ['qa/orca-250-integracao-20261219']
+    paths: ['.github/workflows/build_orca250_qa.yml', 'src/**', 'resources/**', 'version.inc', 'deps/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+      build-deps-only: false
+      force-build: false
