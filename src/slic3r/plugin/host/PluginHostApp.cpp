@@ -153,7 +153,7 @@ py::object loaded_filaments()
     if (!match) return std::move(out);
     py::list slots;
     auto add = [&](const DevAmsTray& tray, const std::string& location) {
-        if (!tray.is_exists || tray.is_slot_placeholder) return;
+        if (tray.is_slot_placeholder) return;
         py::dict slot;
         auto info = app.preset_bundle->get_filament_by_filament_id(tray.setting_id);
         slot["name"] = info && !info->is_system ? info->filament_name : std::string();
@@ -166,11 +166,15 @@ py::object loaded_filaments()
         for (auto& unit : fs->GetAmsList()) {
             if (!unit.second || !unit.second->IsExist()) continue;
             for (auto& entry : unit.second->GetTrays())
-                if (entry.second) add(*entry.second, "AMS " + unit.first + " / " + entry.first);
+                if (entry.second && entry.second->is_exists) add(*entry.second, "AMS " + unit.first + " / " + entry.first);
         }
     }
-    if (machine->ams_support_virtual_tray)
-        for (auto& tray : machine->vt_slot) add(tray, "Externo");
+    // parse_vt_tray has no AMS occupancy flag. Require the active external
+    // path and filament sensor, so an old configured colour cannot leak in.
+    if (machine->ams_support_virtual_tray && ext && ext->HasFilamentInExt(0)) {
+        for (auto& tray : machine->vt_slot)
+            if (!tray.id.empty() && tray.id == ext->GetCurrentAmsId()) add(tray, "Externo");
+    }
     out["slots"] = slots;
     return std::move(out);
 }
