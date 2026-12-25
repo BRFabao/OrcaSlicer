@@ -10,6 +10,9 @@
 #include <libslic3r_version.h>
 #include <slic3r/GUI/BuildCommit.hpp>
 #include <slic3r/GUI/DeviceCore/DevManager.h>
+#include <slic3r/GUI/DeviceCore/DevFilaSystem.h>
+#include <slic3r/GUI/DeviceCore/DevExtruderSystem.h>
+#include <cmath>
 #include <slic3r/GUI/DeviceManager.hpp>
 #include <slic3r/GUI/GUI.hpp>
 #include <slic3r/GUI/GUI_App.hpp>
@@ -128,6 +131,50 @@ py::dict app_info()
     return out;
 }
 
+// Baleia QA: read the selected machine's current slots only, never project colours.
+py::object loaded_filaments()
+{
+    require_main_thread("loaded_filaments");
+    auto& app = current_app();
+    auto* devices = app.getDeviceManager();
+    auto* machine = devices ? devices->get_selected_machine() : nullptr;
+    if (!machine || !machine->is_online() || !machine->is_connected() || !app.preset_bundle)
+        return py::none();
+    auto& printer = app.preset_bundle->printers.get_edited_preset();
+    auto* ext = machine->GetExtderSystem();
+    auto* diam = printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+    const auto model = machine->get_show_printer_type();
+    const double nozzle = ext ? ext->GetNozzleDiameter(0) : 0.0;
+    py::dict out;
+    out["printer"] = printer.name;
+    bool match = !model.empty() && printer.get_printer_type(app.preset_bundle) == model &&
+        diam && diam->values.size() == 1 && nozzle > 0 && std::abs(nozzle - diam->values.front()) < 0.001;
+    out["matches"] = match;
+    if (!match) return std::move(out);
+    py::list slots;
+    auto add = [&](const DevAmsTray& tray, const std::string& location) {
+        if (!tray.is_exists || tray.is_slot_placeholder) return;
+        py::dict slot;
+        auto info = app.preset_bundle->get_filament_by_filament_id(tray.setting_id);
+        slot["name"] = info && !info->is_system ? info->filament_name : std::string();
+        slot["hex"] = tray.color;
+        slot["material"] = tray.m_fila_type;
+        slot["location"] = location;
+        slots.append(slot);
+    };
+    if (auto fs = machine->GetFilaSystem()) {
+        for (auto& unit : fs->GetAmsList()) {
+            if (!unit.second || !unit.second->IsExist()) continue;
+            for (auto& entry : unit.second->GetTrays())
+                if (entry.second) add(*entry.second, "AMS " + unit.first + " / " + entry.first);
+        }
+    }
+    if (machine->ams_support_virtual_tray)
+        for (auto& tray : machine->vt_slot) add(tray, "Externo");
+    out["slots"] = slots;
+    return std::move(out);
+}
+
 py::object selected_printer()
 {
     GUI::GUI_App& app = current_app();
@@ -181,6 +228,7 @@ void host_bindings::register_app(py::module_& host)
              "when the Bambu network plugin is not loaded) and network_plugin_error (empty unless it failed to load).");
     host.def("gl_info", &gl_info,
              "OpenGL vendor, renderer, version, glsl_version and core_profile of the 3D view; None before it has been created.");
+    host.def("loaded_filaments", &loaded_filaments, "Occupied AMS and external positions for the selected printer.");
     host.def("selected_printer", &selected_printer,
              "Agent, model_id, connection ('lan' or 'cloud'), online, connected and firmware of the printer selected in the "
              "device list; model_id and firmware are empty for non-Bambu agents. None when none is selected. Print hosts "
