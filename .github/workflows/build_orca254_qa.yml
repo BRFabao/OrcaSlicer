@@ -1,4 +1,5 @@
 name: Orca 2.5.4 filament slots Windows x64 QA
+run-name: "Baleia QA - AMS e carretel externo - ${{ github.ref_name }}"
 on:
   push:
     branches: ['qa/filamentos-slots-20261225']
