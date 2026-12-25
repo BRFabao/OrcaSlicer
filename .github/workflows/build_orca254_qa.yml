@@ -1,27 +1,16 @@
-name: Orca 2.5.4 clean Windows x64 QA
+name: Orca 2.5.4 filament slots Windows x64 QA
 on:
   push:
-    branches: ['qa/orca-254-integracao-20261219']
+    branches: ['qa/filamentos-slots-20261225']
     paths: ['.github/workflows/build_orca254_qa.yml', 'src/**', 'resources/**', 'version.inc', 'deps/**']
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: orca254-windows-qa
+  group: orca254-filamentos-slots-qa
   cancel-in-progress: true
 jobs:
-  superseded_qa:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Cancel superseded 2.5.0 QA run in this repository
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run cancel 50524526988 --repo "${{ github.repository }}"
   windows:
     uses: ./.github/workflows/build_check_cache.yml
     with:
