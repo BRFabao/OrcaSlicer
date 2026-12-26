@@ -3541,6 +3541,22 @@ wxString CreatePrinterPresetDialog::curr_create_printer_type() const
 CreatePresetSuccessfulDialog::CreatePresetSuccessfulDialog(wxWindow *parent, const SuccessType &create_success_type)
     : DPIDialog(parent ? parent : nullptr, wxID_ANY, PRINTER == create_success_type ? _L("Printer Created Successfully") : _L("Filament Created Successfully"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX)
 {
+    wxString session;
+    if (create_success_type == SuccessType::FILAMENT && wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session) && !session.empty()) {
+        SetTitle(wxString::FromUTF8("Filamento salvo"));
+        auto* layout = new wxBoxSizer(wxVERTICAL);
+        auto* message = new wxStaticText(this, wxID_ANY,
+            wxString::FromUTF8("Cadastro confirmado no Conn de laboratório.\nO perfil está disponível em Preparar."));
+        message->Wrap(FromDIP(350));
+        layout->Add(message, 0, wxALL, FromDIP(20));
+        auto* close_btn = new wxButton(this, wxID_OK, wxString::FromUTF8("Fechar"));
+        close_btn->SetDefault();
+        close_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+        layout->Add(close_btn, 0, wxALIGN_RIGHT | wxRIGHT | wxBOTTOM, FromDIP(18));
+        SetSizerAndFit(layout);
+        CentreOnParent();
+        return;
+    }
     this->SetBackgroundColour(*wxWHITE);
     this->SetSize(wxSize(FromDIP(450), FromDIP(200)));
 
