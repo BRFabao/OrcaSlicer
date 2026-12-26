@@ -1,3 +1,5 @@
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/basic_socket_iostream.hpp>
 #include "CreatePresetsDialog.hpp"
 #include <algorithm>
 #include <any>
@@ -46,6 +48,13 @@
 #include <unordered_set>
 #include <openssl/md5.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <wx/file.h>
+#include <wx/combobox.h>
+#include <wx/choice.h>
+#include <wx/clrpicker.h>
+#include <wx/stattext.h>
+#include <wx/button.h>
 #include <wx/anybutton.h>
 #include <wx/colour.h>
 #include <wx/dcgraph.h>
@@ -720,9 +729,16 @@ static void adjust_dialog_in_screen(DPIDialog* dialog) {
     if (pos_x != dialog_x || pos_y != dialog_y) { dialog->SetPosition(wxPoint(dialog_x, dialog_y)); }
 }
 
+#include "BaleiaMasterQA.inc"
+
 CreateFilamentPresetDialog::CreateFilamentPresetDialog(wxWindow *parent)
 	: DPIDialog(parent ? parent : nullptr, wxID_ANY, _L("Create Filament"), wxDefaultPosition, wxDefaultSize, wxCAPTION | wxCLOSE_BOX | wxCENTRE | wxRESIZE_BORDER)
 {
+    wxString qa_session;
+    if (wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &qa_session) && !qa_session.empty()) {
+        baleia_qa::build_dialog(this, qa_session);
+        return;
+    }
     m_create_type.base_filament = _L("Create Based on Current Filament");
     m_create_type.base_filament_preset = _L("Copy Current Filament Preset ");
     get_all_filament_presets();

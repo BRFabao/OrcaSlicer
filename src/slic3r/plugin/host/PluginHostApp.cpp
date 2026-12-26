@@ -18,6 +18,8 @@
 #include <slic3r/GUI/GUI_App.hpp>
 #include <slic3r/GUI/OpenGLManager.hpp>
 #include <slic3r/GUI/Plater.hpp>
+#include <slic3r/GUI/MainFrame.hpp>
+#include <wx/utils.h>
 #include <slic3r/Utils/CloudProvider.hpp>
 #include <slic3r/Utils/NetworkAgent.hpp>
 #include <slic3r/Utils/NetworkAgentFactory.hpp>
@@ -179,6 +181,41 @@ py::object loaded_filaments()
     return std::move(out);
 }
 
+// Only queue a wizard in an empty, unmodified QA project with the exact active preset.
+std::string open_filament_test(const std::string& kind, const std::string& printer, const std::string& filament)
+{
+    require_main_thread("open_filament_test");
+    wxString session;
+    if (!wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session) || session.empty()) return "disabled";
+    GUI::CalibKind test;
+    if (kind == "nozzle_temperature") test = GUI::CalibKind::Temperature;
+    else if (kind == "filament_max_volumetric_speed") test = GUI::CalibKind::MaxVolumetric;
+    else if (kind == "pressure_advance") test = GUI::CalibKind::PressureAdvance;
+    else if (kind == "filament_flow_ratio") test = GUI::CalibKind::FlowRatio;
+    else if (kind == "retraction") test = GUI::CalibKind::Retraction;
+    else return "unsupported";
+    auto* frame = current_app().mainframe;
+    auto* plater = current_plater();
+    auto* bundle = current_preset_bundle();
+    if (!frame || !plater->is_empty_project() || plater->is_project_dirty()) return "project";
+    const auto expected = filament + " @" + printer;
+    auto matches = [bundle,printer,expected]() {
+        if (printer.empty() || bundle->printers.get_edited_preset().name != printer ||
+            bundle->filament_presets.size() != 1 || bundle->filament_presets.front() != expected) return false;
+        auto* p = bundle->filaments.find_preset(expected);
+        return p && p->is_user() && !bundle->filaments.current_is_dirty() && !bundle->printers.current_is_dirty();
+    };
+    if (!matches()) return "selection";
+    frame->CallAfter([frame,plater,bundle,matches,test]() {
+        if (!wxTheApp || GUI::wxGetApp().mainframe != frame || GUI::wxGetApp().plater() != plater ||
+            GUI::wxGetApp().preset_bundle != bundle || !matches() || !plater->is_empty_project() || plater->is_project_dirty()) return;
+        frame->select_tab(TAB_ID_PREPARE);
+        if (plater->is_view3D_shown() && matches() && plater->is_empty_project() && !plater->is_project_dirty())
+            frame->run_calibration(test);
+    });
+    return "queued";
+}
+
 py::object selected_printer()
 {
     GUI::GUI_App& app = current_app();
@@ -232,6 +269,7 @@ void host_bindings::register_app(py::module_& host)
              "when the Bambu network plugin is not loaded) and network_plugin_error (empty unless it failed to load).");
     host.def("gl_info", &gl_info,
              "OpenGL vendor, renderer, version, glsl_version and core_profile of the 3D view; None before it has been created.");
+    host.def("open_filament_test", &open_filament_test, "Open the native calibration wizard for a matching empty QA project.");
     host.def("loaded_filaments", &loaded_filaments, "Occupied AMS and external positions for the selected printer.");
     host.def("selected_printer", &selected_printer,
              "Agent, model_id, connection ('lan' or 'cloud'), online, connected and firmware of the printer selected in the "
