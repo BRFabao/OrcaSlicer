@@ -30,6 +30,8 @@
 namespace Slic3r {
 namespace GUI {
 
+namespace baleia_qa { void restore_pending_filaments(); }
+
 class CreateFilamentPresetDialog : public DPIDialog
 {
 public:

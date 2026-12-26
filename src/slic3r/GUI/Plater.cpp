@@ -8972,6 +8972,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 {
     if (config_loaded_out != nullptr)
         *config_loaded_out = false;
+    if (!input_files.empty())
+        baleia_qa::restore_pending_filaments();
 
     std::vector<size_t> empty_result;
     bool dlg_cont = true;
@@ -13914,6 +13916,8 @@ void Plater::priv::on_tab_selection_changing(wxBookCtrlEvent& e)
         e.Skip();
         return;
     }
+    if (new_sel != e.GetOldSelection())
+        q->CallAfter([] { baleia_qa::restore_pending_filaments(); });
     const wxString new_name = main_frame->m_tabpanel->GetPageName(new_sel);
     sidebar_layout.show = new_name == TAB_ID_PREPARE || new_name == TAB_ID_PREVIEW;
     update_sidebar();
@@ -16113,6 +16117,7 @@ int Plater::new_project(bool skip_confirm, bool silent, const wxString& project_
     if (!skip_confirm && (result = close_with_confirm(check)) == wxID_CANCEL)
         return wxID_CANCEL;
 
+    baleia_qa::restore_pending_filaments();
     m_only_gcode = false;
     m_exported_file = false;
     m_loading_project = false;

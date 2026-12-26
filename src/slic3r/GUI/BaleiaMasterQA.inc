@@ -74,6 +74,15 @@ static bool install_profiles(const Json& m)
         const auto& printer = job.first;
         Preset base(*presets.find_preset(job.second));
         base.config.set_key_value("default_filament_colour", new ConfigOptionStrings({hex}));
+        for (const auto& profile : m.at("profiles")) {
+            if (profile.at("printer") != printer || profile.at("variant") != "Direct Drive Standard" ||
+                !profile.contains("confirmed")) continue;
+            const auto& confirmed = profile.at("confirmed");
+            for (auto it = confirmed.begin(); it != confirmed.end(); ++it) {
+                auto* option = base.config.option(it.key(), true);
+                if (!option || !option->deserialize(it.value().get<std::string>())) return false;
+            }
+        }
         DynamicConfig config;
         config.set_key_value("filament_vendor", new ConfigOptionStrings({vendor}));
         config.set_key_value("filament_type", new ConfigOptionStrings({type}));
@@ -82,7 +91,35 @@ static bool install_profiles(const Json& m)
         if (!presets.clone_presets_for_filament(&base, failures, name, id, config, printer, false)) return false;
     }
     bundle->update_compatible(PresetSelectCompatibleType::Always);
+    if (m.contains("restore_id")) return true;
     return presets.find_preset(name + " @" + bundle->printers.get_edited_preset().name) != nullptr;
+}
+
+// Only the Conn can schedule a local restore. Reuse its current Master on the next entry.
+void restore_pending_filaments()
+{
+    wxString session;
+    if (!wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session) || session.empty() ||
+        !wxFileExists(session + ".restore") || !wxGetApp().mainframe || !wxGetApp().preset_bundle)
+        return;
+    static bool busy = false;
+    if (busy) return;
+    busy = true;
+    try {
+        auto response = exchange_master(session, {{"action","restore_pending"}});
+        if (response.at("ok").get<bool>()) {
+            bool changed = false;
+            for (const auto& item : response.at("items")) {
+                if (!install_profiles(item)) continue;
+                changed = true;
+                exchange_master(session, {{"action","restore_done"},{"id",item.at("restore_id")}});
+            }
+            if (changed) wxGetApp().sidebar().update_all_preset_comboboxes();
+        }
+    } catch (const std::exception&) {
+        BOOST_LOG_TRIVIAL(warning) << "Baleia QA: local filament restoration pending";
+    }
+    busy = false;
 }
 
 static void build_dialog(wxDialog* dlg, const wxString& path)
