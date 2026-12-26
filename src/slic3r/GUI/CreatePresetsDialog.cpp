@@ -4891,6 +4891,32 @@ wxWindow *EditFilamentPresetDialog::create_dialog_buttons()
                           _L("Delete filament"), wxYES | wxCANCEL | wxCANCEL_DEFAULT | wxCENTRE);
         int res = dlg.ShowModal();
         if (wxID_YES == res) {
+            wxString qa_session;
+            std::string retired_id;
+            if (wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &qa_session) && !qa_session.empty()) {
+                // Retire the complete filament only after the existing native confirmation.
+                std::set<std::string> names;
+                for (const auto &entry : m_printer_compatible_presets)
+                    for (const auto &preset : entry.second)
+                        names.insert(preset->name);
+                try {
+                    auto reply = baleia_qa::exchange_master(qa_session, {
+                        {"action", "retire_filament"}, {"filament_id", m_filament_id}, {"names", names}
+                    });
+                    if (!reply.at("ok").get<bool>()) {
+                        MessageDialog error(this, from_u8(reply.at("message").get<std::string>()),
+                                            _L("Delete filament"), wxOK | wxCENTRE);
+                        error.ShowModal();
+                        return;
+                    }
+                    retired_id = reply.at("retired_id").get<std::string>();
+                } catch (const std::exception &) {
+                    MessageDialog error(this, wxString::FromUTF8("Confira o Conn e o estado do cadastro antes de tentar novamente."),
+                                        _L("Delete filament"), wxOK | wxCENTRE);
+                    error.ShowModal();
+                    return;
+                }
+            }
             PresetBundle *preset_bundle = wxGetApp().preset_bundle;
             std::set<std::shared_ptr<Preset>> inherit_preset_names;
             std::set<std::shared_ptr<Preset>> root_preset_names;
@@ -4919,6 +4945,26 @@ wxWindow *EditFilamentPresetDialog::create_dialog_buttons()
             for (size_t i = 0; i < wxGetApp().preset_bundle->filament_presets.size(); ++i) {
                 auto preset = wxGetApp().preset_bundle->filaments.find_preset(wxGetApp().preset_bundle->filament_presets[i]);
                 if (preset == nullptr) wxGetApp().preset_bundle->filament_presets[i] = wxGetApp().preset_bundle->filaments.get_selected_preset_name();
+            }
+            if (!retired_id.empty()) {
+                bool applied = true;
+                for (const auto &preset : preset_bundle->filaments.get_presets())
+                    if (preset.filament_id == m_filament_id) applied = false;
+                if (applied) {
+                    try {
+                        const auto reply = baleia_qa::exchange_master(qa_session, {
+                            {"action", "retirement_applied"}, {"id", retired_id}
+                        });
+                        applied = reply.at("ok").get<bool>();
+                    } catch (const std::exception &) {
+                        applied = false;
+                    }
+                }
+                if (!applied) {
+                    MessageDialog warning(this, wxString::FromUTF8("Exclusão registrada. O Conn ainda precisa conferir os perfis locais."),
+                                          _L("Delete filament"), wxOK | wxCENTRE);
+                    warning.ShowModal();
+                }
             }
             EndModal(wxID_OK);
         }
