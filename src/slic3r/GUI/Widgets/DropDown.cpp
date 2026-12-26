@@ -1,5 +1,6 @@
 #include "DropDown.hpp"
 #include "Label.hpp"
+#include "../PresetComboBoxes.hpp"
 
 #include <cassert>
 #include <algorithm>
@@ -391,6 +392,9 @@ void DropDown::render(wxDC &dc)
         rcContent.width = action_column.first - rcContent.x;
 
     std::set<wxString> groups;
+    // A filament group borrows its first preset's row, but the swatch belongs only to the preset.
+    auto *preset_combo = dynamic_cast<Slic3r::GUI::PresetComboBox *>(GetParent());
+    const bool filament_menu = group.IsEmpty() && preset_combo && preset_combo->get_type() == Slic3r::Preset::TYPE_FILAMENT;
     // draw texts & icons
     int index = 0;
     for (int i = 0; i < items.size(); ++i) {
@@ -437,14 +441,15 @@ void DropDown::render(wxDC &dc)
 
         auto &  icon  = item.icon;
         auto size2 = GetBmpSize(icon);
-        if (iconSize.x > 0) {
+        const bool show_icon = !filament_menu || item.group_key.IsEmpty();
+        if (show_icon && iconSize.x > 0) {
             if (icon.IsOk()) {
                 pt.y += (rcContent.height - size2.y) / 2;
                 dc.DrawBitmap(icon, pt);
             }
             pt.x += iconSize.x + 5;
             pt.y = rcContent.y;
-        } else if (icon.IsOk()) {
+        } else if (show_icon && icon.IsOk()) {
             pt.y += (rcContent.height - size2.y) / 2;
             dc.DrawBitmap(icon, pt);
             pt.x += size2.x + 5;
