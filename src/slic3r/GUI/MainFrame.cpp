@@ -36,6 +36,10 @@
 #include <utility>
 #include "libslic3r/libslic3r.h"
 #include <nlohmann/json.hpp>
+#include <wx/button.h>
+#include <wx/stattext.h>
+#include <wx/timer.h>
+#include <chrono>
 #include <algorithm>
 #include <wx/dirdlg.h>
 #include <exception>
@@ -1493,6 +1497,96 @@ DesignPanel* MainFrame::shown_design_panel() const
 }
 #endif
 
+namespace baleia_qa {
+nlohmann::json exchange_master(const wxString&, nlohmann::json);
+
+static bool combo_pilot()
+{
+    wxString device, session;
+    return wxGetEnv("STUDIO3D_QA_LAN_DEVICE", &device) && device == "IMP-000002" &&
+           wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session) && !session.empty();
+}
+
+class ConnDevicePage final : public wxPanel {
+    wxStaticText *profile, *status, *rows;
+    wxTimer expiry;
+public:
+    explicit ConnDevicePage(wxWindow* parent) : wxPanel(parent), expiry(this)
+    {
+        auto* column = new wxBoxSizer(wxVERTICAL);
+        auto add_line = [&](const wxString& value) {
+            auto* line = new wxStaticText(this, wxID_ANY, value, wxDefaultPosition, wxDefaultSize, 0);
+            column->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(24));
+            return line;
+        };
+        auto* title = add_line("Combo 7   /   Bambu Lab A1   /   AMS Lite");
+        title->SetFont(GetFont().Larger().Bold());
+        profile = add_line("");
+        status = add_line("");
+        status->SetFont(GetFont().Bold());
+        rows = add_line("");
+        auto* refresh = new wxButton(this, wxID_ANY, "Atualizar pelo Conn");
+        column->Add(refresh, 0, wxALL, FromDIP(24));
+        SetSizer(column);
+        refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { update_inventory(); });
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { clear_inventory("Leitura vencida. Consulte a Combo 7 novamente pelo Conn."); }, expiry.GetId());
+    }
+
+    void clear_inventory(const wxString& message)
+    {
+        expiry.Stop();
+        status->SetLabel(message);
+        rows->SetLabel("");
+        Layout();
+    }
+
+    void update_inventory()
+    {
+        clear_inventory("Sem leitura LAN recente. Consulte a Combo 7 pelo Conn e clique em Atualizar.");
+        profile->SetLabel("");
+        try {
+            wxString session;
+            if (!wxGetApp().preset_bundle || !wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session))
+                throw std::runtime_error("session");
+            const auto printer = wxGetApp().preset_bundle->printers.get_edited_preset().name;
+            profile->SetLabel(wxString("Perfil em Preparar    ") + from_u8(printer));
+            Layout();
+            auto reply = exchange_master(session, {{"action","lan_slots"},{"device","IMP-000002"},{"printer",printer}});
+            if (!reply.at("ok").get<bool>()) throw std::runtime_error("conn");
+            const auto& reading = reply.at("reading");
+            if (reading.is_null()) return;
+            if (!reading.at("matches").get<bool>()) {
+                clear_inventory("Confira o modelo e o bico selecionados em Preparar.");
+                return;
+            }
+            const double sample = reading.at("sample").get<double>();
+            const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+            const double remaining = 90.0 - (now - sample);
+            if (!(remaining > 0 && remaining <= 90)) return;
+            wxString list;
+            bool external = false;
+            for (const auto& slot : reading.at("slots")) {
+                auto location = slot.at("location").get<std::string>();
+                external |= location == "Externo";
+                auto material = slot.at("material").get<std::string>();
+                auto name = slot.at("name").get<std::string>();
+                list += from_u8(location) + "      " + (material.empty() ? wxString("Dados incompletos") :
+                    from_u8(material + "   " + slot.at("hex").get<std::string>())) + "      " +
+                    (name.empty() ? wxString("Perfil Master a identificar") : from_u8(name)) + "\n\n";
+            }
+            if (list.empty()) list = "Nenhum filamento confirmado.\n\n";
+            if (!external) list += "Carretel externo sem leitura confirmada.";
+            rows->SetLabel(list);
+            status->SetLabel(wxString("Leitura local do Conn    ") + wxDateTime(static_cast<time_t>(sample)).Format("%H:%M:%S"));
+            expiry.StartOnce(1 + static_cast<int>(remaining * 1000));
+            Layout();
+        } catch (...) {
+            clear_inventory(wxString::FromUTF8("Conn indisponível. Confira a sessão de QA."));
+        }
+    }
+};
+} // namespace baleia_qa
+
 void MainFrame::init_tabpanel() {
     // wxNB_NOPAGETHEME: Disable Windows Vista theme for the Notebook background. The theme performance is terrible on
     // Windows 10 with multiple high resolution displays connected.
@@ -1549,6 +1643,9 @@ void MainFrame::init_tabpanel() {
             DesignPanel::ensure()->on_tab_shown();
         }
 #endif
+        else if (auto* conn = dynamic_cast<baleia_qa::ConnDevicePage*>(panel)) {
+            conn->update_inventory();
+        }
         else if (panel == m_monitor_page) {
             //monitor
         }
@@ -1612,7 +1709,13 @@ void MainFrame::init_tabpanel() {
         //BBS add pages
     m_monitor_page = new LazyPage<MonitorPanel>(m_tabpanel, TAB_ID_MONITOR, 20);
     m_lazy_pages.push_back(m_monitor_page);
-    m_tabpanel->AddPage(TAB_ID_MONITOR, m_monitor_page, _L("Device"), "tab_monitor_active");
+    if (baleia_qa::combo_pilot()) {
+        auto* conn = new baleia_qa::ConnDevicePage(m_tabpanel);
+        conn->SetName("baleia_conn_device_qa");
+        m_monitor_page->Hide();
+        m_tabpanel->AddPage(TAB_ID_MONITOR, conn, _L("Device"), "tab_monitor_active");
+    } else
+        m_tabpanel->AddPage(TAB_ID_MONITOR, m_monitor_page, _L("Device"), "tab_monitor_active");
 
     m_printer_view_page = new LazyPage<PrinterWebView>(m_tabpanel, TAB_ID_MONITOR_WEB, 50, [this](wxWindow* parent) {
         auto* view = new PrinterWebView(parent);
@@ -1666,6 +1769,7 @@ void MainFrame::init_tabpanel() {
 
 // SoftFever
 void MainFrame::show_device(bool should_use_native) {
+    if (baleia_qa::combo_pilot()) return;
     auto idx = -1;
 
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");

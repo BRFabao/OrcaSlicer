@@ -1,7 +1,7 @@
 // The QA launcher supplies an ACL-restricted session descriptor. No SQL or cloud access.
 namespace baleia_qa {
 using Json = nlohmann::json;
-static Json exchange_master(const wxString& path, Json request)
+Json exchange_master(const wxString& path, Json request)
 {
     wxFile file(path);
     wxString raw;
