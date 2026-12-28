@@ -40,6 +40,9 @@
 #include <wx/stattext.h>
 #include <wx/timer.h>
 #include <wx/choice.h>
+#include <wx/gauge.h>
+#include <wx/scrolwin.h>
+#include <wx/msgdlg.h>
 #include <wx/textctrl.h>
 #include <wx/fswatcher.h>
 #include <chrono>
@@ -1510,11 +1513,16 @@ static bool combo_pilot()
            wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session) && !session.empty();
 }
 
-class ConnDevicePage final : public wxPanel {
+class ConnDevicePage final : public wxScrolledWindow {
     wxChoice* machines;
     wxTextCtrl* password;
     wxButton *connect_btn, *disconnect_btn;
-    wxStaticText *model, *status, *metrics, *slots;
+    wxStaticText *model, *status, *job,*detail,*notice,*metrics[4],*slots[5];
+    wxPanel* chips[5];
+    wxGauge* bar;
+    wxButton *pause_btn,*resume_btn,*stop_btn;
+    std::string ticket;
+    wxTimer limit;
     wxTimer expiry;
     std::unique_ptr<wxFileSystemWatcher> watcher;
     std::vector<std::string> ids;
@@ -1522,12 +1530,38 @@ class ConnDevicePage final : public wxPanel {
 
     static wxString str(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
 
+    void disable()
+    {
+        limit.Stop();
+        ticket.clear();
+        for (auto* b : {pause_btn,resume_btn,stop_btn}) b->Disable();
+    }
+    void confirm_action(std::string verb,wxString title)
+    {
+        if(ticket.empty()) return;
+        const auto token=ticket, device=selected;
+        wxString msg=title+"?\n\n"+machines->GetStringSelection()+"\n"+job->GetLabel();
+        if(verb=="stop") msg+=str("\n\nIsso encerra a impressão inteira.");
+        wxMessageDialog dlg(this,msg,title,wxYES_NO|wxNO_DEFAULT|wxICON_WARNING);
+        if(dlg.ShowModal()!=wxID_YES) return;
+        if(token==ticket && selected==device) request(verb);
+        else { notice->SetLabel(str("O trabalho mudou. Confira os dados.")); Layout(); }
+    }
+    void set_slot(int i,wxString label,wxColour color=wxColour(98,106,111))
+    {
+        slots[i]->SetLabel(label);
+        chips[i]->SetBackgroundColour(color);
+        chips[i]->Refresh();
+    }
     void clear_live(const wxString& label)
     {
         expiry.Stop();
         status->SetLabel(label);
-        metrics->SetLabel("");
-        slots->SetLabel("");
+        disable();
+        for(auto* v:metrics) v->SetLabel("--");
+        job->SetLabel("Aguardando dados da impressora");
+        detail->SetLabel("--"); notice->SetLabel(""); bar->SetValue(0);
+        for(int i=0;i<5;++i) set_slot(i,"Sem leitura");
         Layout();
     }
 
@@ -1543,8 +1577,9 @@ class ConnDevicePage final : public wxPanel {
                 req["code"] = into_u8(password->GetValue());
                 password->Clear();
             }
+            if(verb=="pause"||verb=="resume"||verb=="stop") req["ticket"]=ticket;
             auto result = exchange_master(session, std::move(req));
-            if (!result.at("ok").get<bool>()) throw std::runtime_error("conn");
+            if (!result.at("ok").get<bool>()) {clear_live(str("Ação recusada pelo Conn. Aguarde nova leitura.")); return;}
             selected = result.at("selected").get<std::string>();
             const auto& fleet = result.at("fleet");
             if (ids.empty()) {
@@ -1555,7 +1590,7 @@ class ConnDevicePage final : public wxPanel {
             }
             for (size_t i=0; i<ids.size(); ++i) {
                 if (ids[i] != selected) continue;
-                machines->SetSelection(static_cast<int>(i));
+                if (machines->GetSelection()!=static_cast<int>(i)) machines->SetSelection(static_cast<int>(i));
                 model->SetLabel(str(fleet.at(i).at("modelo").get<std::string>() + "     /     Preparar    " + printer));
             }
             const bool paired = result.at("paired").get<bool>();
@@ -1589,28 +1624,42 @@ class ConnDevicePage final : public wxPanel {
             else if (state=="FAILED") state="Falha";
             status->SetLabel(label + "    " + str(state) + "    " + wxDateTime(static_cast<time_t>(stamp)).Format("%H:%M:%S"));
             auto nozzle = live.at("bico").is_string() ? str(live.at("bico").get<std::string>()+" mm") : wxString("--");
-            metrics->SetLabel(wxString("Bico   ") + nozzle + "     " + number("nozzle_temper"," °C") +
-                "        Mesa   " + number("bed_temper"," °C") + "        Progresso   " + number("mc_percent","%") +
-                "        Velocidade   " + number("spd_mag","%"));
-            const auto& reading = result.at("reading");
-            wxString list;
-            if (reading.is_null()) list="Aguardando dados dos filamentos.";
-            else if (!reading.at("matches").get<bool>()) list="Confira o modelo e o bico em Preparar.";
-            else {
-                bool external = false;
-                for (const auto& slot : reading.at("slots")) {
-                    auto location = slot.at("location").get<std::string>();
-                    external |= location == "Externo";
-                    auto material = slot.at("material").get<std::string>();
-                    auto name = slot.at("name").get<std::string>();
-                    list += str(location + "      " + (material.empty() ? "Dados incompletos" :
-                        material + "   " + slot.at("hex").get<std::string>()) + "      " +
-                        (name.empty() ? "Perfil Master a identificar" : name) + "\n\n");
-                }
-                if (list.empty()) list = "Nenhum filamento confirmado.\n\n";
-                if (!external) list += "Carretel externo sem leitura confirmada.";
+            metrics[0]->SetLabel(number("nozzle_temper"," °C"));
+            metrics[1]->SetLabel(number("bed_temper"," °C"));
+            metrics[2]->SetLabel(number("spd_mag","%"));
+            metrics[3]->SetLabel(nozzle);
+            auto field=[&](const char* k)->std::string{
+                return live.contains(k)&&live.at(k).is_string()?live.at(k).get<std::string>():"";
+            };
+            job->SetLabel(str(field("job").empty()?"Nome do trabalho indisponível":field("job")));
+            detail->SetLabel(number("mc_percent","%")+ "     Camada "+number("layer_num","")+" / "+number("total_layer_num","")+
+                "     Restante "+number("mc_remaining_time"," min"));
+            int pct=live.at("mc_percent").is_number()?live.at("mc_percent").get<int>():0;
+            bar->SetValue(pct<0?0:pct>100?100:pct);
+            notice->SetLabel(str(field("notice")));
+            disable();
+            if(remaining>60 && !field("ticket").empty()){
+                ticket=field("ticket");
+                bool running=field("estado")=="RUNNING",paused=field("estado")=="PAUSE";
+                pause_btn->Enable(running);
+                resume_btn->Enable(paused&&live.value("can_resume",false));
+                stop_btn->Enable(paused||running);
+                limit.StartOnce(1+static_cast<int>((remaining-60)*1000));
             }
-            slots->SetLabel(list);
+            const auto& reading=result.at("reading");
+            bool valid=!reading.is_null()&&reading.at("matches").get<bool>();
+            for(int i=0;i<5;++i) set_slot(i,str(valid?(i==4?"Sem confirmação":"Vazio"):
+                (reading.is_null()?"Sem leitura":"Confira o modelo e o bico em Preparar")));
+            if(valid) for(const auto& slot:reading.at("slots")){
+                auto loc=slot.at("location").get<std::string>();
+                int i=loc=="Externo"?4:loc=="AMS Lite 1"?0:loc=="AMS Lite 2"?1:loc=="AMS Lite 3"?2:loc=="AMS Lite 4"?3:-1;
+                if(i<0)continue;
+                auto hex=slot.at("hex").get<std::string>(),name=slot.at("name").get<std::string>(),mat=slot.at("material").get<std::string>();
+                wxColour color(98,106,111);
+                if(hex.size()==7)color.Set(str(hex));
+                set_slot(i,str((mat.empty()?"Dados incompletos":mat+"    "+hex)+"\n"+
+                    (name.empty()?"Perfil Master a identificar":name)),color);
+            }
             expiry.StartOnce(1 + static_cast<int>(remaining * 1000));
             Layout();
         } catch (...) {
@@ -1618,33 +1667,106 @@ class ConnDevicePage final : public wxPanel {
         }
     }
 public:
-    explicit ConnDevicePage(wxWindow* parent) : wxPanel(parent), expiry(this)
+    explicit ConnDevicePage(wxWindow* parent) : wxScrolledWindow(parent), limit(this), expiry(this)
     {
-        auto* column = new wxBoxSizer(wxVERTICAL);
-        auto add = [&](wxWindow* child) { column->Add(child, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(18)); };
-        auto line = [&](const wxString& title) {
-            auto* value = new wxStaticText(this, wxID_ANY, title);
-            add(value);
-            return value;
+        const int pad=FromDIP(18),gap=FromDIP(10);
+        SetScrollRate(gap,gap);
+        auto* root=new wxBoxSizer(wxVERTICAL);
+        auto* column=new wxBoxSizer(wxVERTICAL);
+        root->Add(column,1,wxALL|wxEXPAND,pad);
+        auto label=[&](wxWindow* owner,wxString title,int extra=0){
+            auto* line=new wxStaticText(owner,wxID_ANY,title,wxDefaultPosition,wxDefaultSize,wxST_ELLIPSIZE_END);
+            if(extra){
+                auto font=GetFont();
+                font.SetPointSize(font.GetPointSize()+extra);
+                font.SetWeight(wxFONTWEIGHT_BOLD);
+                line->SetFont(font);
+            }
+            line->SetMinSize(wxSize(FromDIP(42),-1));
+            return line;
         };
-        auto* title = line("Impressora");
-        title->SetFont(GetFont().Larger().Bold());
-        machines = new wxChoice(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(300,-1)));
-        add(machines);
-        model = line("");
-        status = line("");
-        status->SetFont(GetFont().Bold());
-        password = new wxTextCtrl(this,wxID_ANY,wxEmptyString,wxDefaultPosition,FromDIP(wxSize(300,-1)),wxTE_PASSWORD);
+        auto* head=new wxBoxSizer(wxHORIZONTAL);
+        auto* title=label(this,"Impressora",3);
+        title->SetMinSize(FromDIP(wxSize(144,-1)));
+        head->Add(title,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,gap);
+        machines=new wxChoice(this,wxID_ANY,wxDefaultPosition,FromDIP(wxSize(225,-1)));
+        head->Add(machines,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,pad);
+        status=label(this,"",1);
+        head->Add(status,1,wxALIGN_CENTER_VERTICAL|wxRIGHT,gap);
+        disconnect_btn=new wxButton(this,wxID_ANY,"Desconectar");
+        head->Add(disconnect_btn,0,wxALIGN_CENTER_VERTICAL);
+        column->Add(head,0,wxEXPAND|wxBOTTOM,gap);
+        model=label(this,"");
+        column->Add(model,0,wxEXPAND|wxBOTTOM,gap);
+        auto* login=new wxBoxSizer(wxHORIZONTAL);
+        password=new wxTextCtrl(this,wxID_ANY,wxEmptyString,wxDefaultPosition,FromDIP(wxSize(230,-1)),wxTE_PASSWORD);
         password->SetHint(str("Código LAN da impressora"));
         password->SetMaxLength(8);
-        add(password);
-        connect_btn = new wxButton(this,wxID_ANY,str("Conectar com código LAN"));
-        disconnect_btn = new wxButton(this,wxID_ANY,"Desconectar");
-        add(connect_btn);
-        add(disconnect_btn);
-        metrics = line("");
-        slots = line("");
-        SetSizer(column);
+        login->Add(password,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,gap);
+        connect_btn=new wxButton(this,wxID_ANY,str("Conectar com código LAN"));
+        login->Add(connect_btn,0,wxALIGN_CENTER_VERTICAL);
+        column->Add(login,0,wxBOTTOM,gap);
+        auto panel=[&](wxBoxSizer* group,bool last){
+            auto* box=new wxPanel(this,wxID_ANY,wxDefaultPosition,wxDefaultSize,wxBORDER_SIMPLE);
+            group->Add(box,1,wxEXPAND|(last?0:wxRIGHT),gap);
+            return box;
+        };
+        auto* strip=new wxBoxSizer(wxHORIZONTAL);
+        column->Add(strip,0,wxEXPAND|wxBOTTOM,pad);
+        const char* names[]={"Temperatura do bico","Temperatura da mesa","Velocidade","Diâmetro do bico"};
+        for(int i=0;i<4;++i){
+            auto* tile=panel(strip,i==3);
+            auto* stack=new wxBoxSizer(wxVERTICAL);
+            tile->SetSizer(stack);
+            stack->Add(label(tile,str(names[i])),0,wxALL|wxEXPAND,gap);
+            metrics[i]=label(tile,"--",7);
+            stack->Add(metrics[i],0,wxLEFT|wxBOTTOM|wxEXPAND,gap);
+        }
+        auto* body=new wxBoxSizer(wxHORIZONTAL);
+        column->Add(body,0,wxEXPAND);
+        auto* left=panel(body,false);
+        auto* right=panel(body,true);
+        auto* work=new wxBoxSizer(wxVERTICAL);
+        left->SetSizer(work);
+        work->Add(label(left,str("Trabalho de impressão"),3),0,wxALL|wxEXPAND,pad);
+        job=label(left,"",1);
+        work->Add(job,0,wxLEFT|wxRIGHT|wxEXPAND,pad);
+        bar=new wxGauge(left,wxID_ANY,100,wxDefaultPosition,FromDIP(wxSize(260,12)));
+        work->Add(bar,0,wxALL|wxEXPAND,pad);
+        detail=label(left,"--");
+        work->Add(detail,0,wxLEFT|wxRIGHT|wxEXPAND,pad);
+        work->AddStretchSpacer();
+        notice=label(left,"");
+        work->Add(notice,0,wxLEFT|wxRIGHT|wxEXPAND,pad);
+        auto* buttons=new wxBoxSizer(wxHORIZONTAL);
+        pause_btn=new wxButton(left,wxID_ANY,"Pausar");
+        resume_btn=new wxButton(left,wxID_ANY,"Retomar");
+        stop_btn=new wxButton(left,wxID_ANY,str("Cancelar impressão"));
+        buttons->Add(pause_btn,1,wxRIGHT,gap);
+        buttons->Add(resume_btn,1,wxRIGHT,gap);
+        buttons->Add(stop_btn,0);
+        work->Add(buttons,0,wxALL|wxEXPAND,pad);
+        auto* supply=new wxBoxSizer(wxVERTICAL);
+        right->SetSizer(supply);
+        supply->Add(label(right,"Filamentos",3),0,wxALL|wxEXPAND,pad);
+        for(int i=0;i<5;++i){
+            auto* row=new wxBoxSizer(wxHORIZONTAL);
+            chips[i]=new wxPanel(right,wxID_ANY,wxDefaultPosition,FromDIP(wxSize(26,34)),wxBORDER_SIMPLE);
+            row->Add(chips[i],0,wxALIGN_CENTER_VERTICAL|wxRIGHT,gap);
+            auto* pos=label(right,i==4?wxString("Externo"):wxString::Format("AMS Lite %d",i+1),1);
+            pos->SetMinSize(FromDIP(wxSize(114,-1)));
+            row->Add(pos,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,gap);
+            slots[i]=label(right,"");
+            slots[i]->SetMinSize(FromDIP(wxSize(200,42)));
+            row->Add(slots[i],1,wxALIGN_CENTER_VERTICAL);
+            supply->Add(row,0,wxLEFT|wxRIGHT|wxBOTTOM|wxEXPAND,pad);
+        }
+        SetSizer(root);
+        clear_live("Consultando o Conn...");
+        pause_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){confirm_action("pause",str("Pausar impressão"));});
+        resume_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){confirm_action("resume",str("Retomar impressão"));});
+        stop_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){confirm_action("stop",str("Cancelar impressão"));});
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){disable();},limit.GetId());
         machines->Bind(wxEVT_CHOICE,[this](wxCommandEvent& e){
             if (static_cast<size_t>(e.GetSelection()) >= ids.size()) return;
             password->Clear();
