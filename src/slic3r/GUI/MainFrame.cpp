@@ -39,6 +39,9 @@
 #include <wx/button.h>
 #include <wx/stattext.h>
 #include <wx/timer.h>
+#include <wx/choice.h>
+#include <wx/textctrl.h>
+#include <wx/fswatcher.h>
 #include <chrono>
 #include <algorithm>
 #include <wx/dirdlg.h>
@@ -1508,81 +1511,165 @@ static bool combo_pilot()
 }
 
 class ConnDevicePage final : public wxPanel {
-    wxStaticText *profile, *status, *rows;
+    wxChoice* machines;
+    wxTextCtrl* password;
+    wxButton *connect_btn, *disconnect_btn;
+    wxStaticText *model, *status, *metrics, *slots;
     wxTimer expiry;
+    std::unique_ptr<wxFileSystemWatcher> watcher;
+    std::vector<std::string> ids;
+    std::string selected = "IMP-000002";
+
+    static wxString str(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
+
+    void clear_live(const wxString& label)
+    {
+        expiry.Stop();
+        status->SetLabel(label);
+        metrics->SetLabel("");
+        slots->SetLabel("");
+        Layout();
+    }
+
+    void request(const std::string& verb)
+    {
+        wxString session;
+        try {
+            if (!wxGetApp().preset_bundle || !wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session))
+                throw std::runtime_error("session");
+            const auto printer = wxGetApp().preset_bundle->printers.get_edited_preset().name;
+            nlohmann::json req = {{"action","fleet20"},{"verb",verb},{"printer",printer},{"device",selected}};
+            if (verb == "connect") {
+                req["code"] = into_u8(password->GetValue());
+                password->Clear();
+            }
+            auto result = exchange_master(session, std::move(req));
+            if (!result.at("ok").get<bool>()) throw std::runtime_error("conn");
+            selected = result.at("selected").get<std::string>();
+            const auto& fleet = result.at("fleet");
+            if (ids.empty()) {
+                for (const auto& item : fleet) {
+                    ids.push_back(item.at("id").get<std::string>());
+                    machines->Append(str(item.at("nome").get<std::string>()));
+                }
+            }
+            for (size_t i=0; i<ids.size(); ++i) {
+                if (ids[i] != selected) continue;
+                machines->SetSelection(static_cast<int>(i));
+                model->SetLabel(str(fleet.at(i).at("modelo").get<std::string>() + "     /     Preparar    " + printer));
+            }
+            const bool paired = result.at("paired").get<bool>();
+            const bool connected = result.at("connected").get<bool>();
+            password->Show(paired && !connected);
+            connect_btn->Show(paired && !connected);
+            disconnect_btn->Show(connected);
+            const auto& live = result.at("live");
+            wxString label = str(result.at("status").get<std::string>());
+            if (live.is_null()) {
+                clear_live(label);
+                return;
+            }
+            const double stamp = live.at("fim").get<double>();
+            const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+            double remaining = 90.0 - (now - stamp);
+            if (!(remaining > 0 && remaining <= 90)) {
+                clear_live("Sem leitura LAN recente.");
+                return;
+            }
+            auto number = [&](const char* key, const char* unit) -> wxString {
+                const auto& value = live.at(key);
+                return value.is_number() ? str(value.dump()+unit) : wxString("--");
+            };
+            std::string state = live.at("estado").is_string() ? live.at("estado").get<std::string>() : "";
+            if (state=="RUNNING") state="Imprimindo";
+            else if (state=="IDLE") state="Em espera";
+            else if (state=="PAUSE") state="Pausada";
+            else if (state=="PREPARE") state="Preparando";
+            else if (state=="FINISH") state="Finalizada";
+            else if (state=="FAILED") state="Falha";
+            status->SetLabel(label + "    " + str(state) + "    " + wxDateTime(static_cast<time_t>(stamp)).Format("%H:%M:%S"));
+            auto nozzle = live.at("bico").is_string() ? str(live.at("bico").get<std::string>()+" mm") : wxString("--");
+            metrics->SetLabel(wxString("Bico   ") + nozzle + "     " + number("nozzle_temper"," °C") +
+                "        Mesa   " + number("bed_temper"," °C") + "        Progresso   " + number("mc_percent","%") +
+                "        Velocidade   " + number("spd_mag","%"));
+            const auto& reading = result.at("reading");
+            wxString list;
+            if (reading.is_null()) list="Aguardando dados dos filamentos.";
+            else if (!reading.at("matches").get<bool>()) list="Confira o modelo e o bico em Preparar.";
+            else {
+                bool external = false;
+                for (const auto& slot : reading.at("slots")) {
+                    auto location = slot.at("location").get<std::string>();
+                    external |= location == "Externo";
+                    auto material = slot.at("material").get<std::string>();
+                    auto name = slot.at("name").get<std::string>();
+                    list += str(location + "      " + (material.empty() ? "Dados incompletos" :
+                        material + "   " + slot.at("hex").get<std::string>()) + "      " +
+                        (name.empty() ? "Perfil Master a identificar" : name) + "\n\n");
+                }
+                if (list.empty()) list = "Nenhum filamento confirmado.\n\n";
+                if (!external) list += "Carretel externo sem leitura confirmada.";
+            }
+            slots->SetLabel(list);
+            expiry.StartOnce(1 + static_cast<int>(remaining * 1000));
+            Layout();
+        } catch (...) {
+            clear_live(str("Conn indisponível. Confira a sessão de QA."));
+        }
+    }
 public:
     explicit ConnDevicePage(wxWindow* parent) : wxPanel(parent), expiry(this)
     {
         auto* column = new wxBoxSizer(wxVERTICAL);
-        auto add_line = [&](const wxString& value) {
-            auto* line = new wxStaticText(this, wxID_ANY, value, wxDefaultPosition, wxDefaultSize, 0);
-            column->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(24));
-            return line;
+        auto add = [&](wxWindow* child) { column->Add(child, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(18)); };
+        auto line = [&](const wxString& title) {
+            auto* value = new wxStaticText(this, wxID_ANY, title);
+            add(value);
+            return value;
         };
-        auto* title = add_line("Combo 7   /   Bambu Lab A1   /   AMS Lite");
+        auto* title = line("Impressora");
         title->SetFont(GetFont().Larger().Bold());
-        profile = add_line("");
-        status = add_line("");
+        machines = new wxChoice(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(300,-1)));
+        add(machines);
+        model = line("");
+        status = line("");
         status->SetFont(GetFont().Bold());
-        rows = add_line("");
-        auto* refresh = new wxButton(this, wxID_ANY, "Atualizar pelo Conn");
-        column->Add(refresh, 0, wxALL, FromDIP(24));
+        password = new wxTextCtrl(this,wxID_ANY,wxEmptyString,wxDefaultPosition,FromDIP(wxSize(300,-1)),wxTE_PASSWORD);
+        password->SetHint(str("Código LAN da impressora"));
+        password->SetMaxLength(8);
+        add(password);
+        connect_btn = new wxButton(this,wxID_ANY,str("Conectar com código LAN"));
+        disconnect_btn = new wxButton(this,wxID_ANY,"Desconectar");
+        add(connect_btn);
+        add(disconnect_btn);
+        metrics = line("");
+        slots = line("");
         SetSizer(column);
-        refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { update_inventory(); });
-        Bind(wxEVT_TIMER, [this](wxTimerEvent&) { clear_inventory("Leitura vencida. Consulte a Combo 7 novamente pelo Conn."); }, expiry.GetId());
+        machines->Bind(wxEVT_CHOICE,[this](wxCommandEvent& e){
+            if (static_cast<size_t>(e.GetSelection()) >= ids.size()) return;
+            password->Clear();
+            selected=ids[e.GetSelection()];
+            clear_live("");
+            request("choose");
+        });
+        connect_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){
+            if (password->GetValue().length()!=8) { status->SetLabel(str("Informe os 8 caracteres do código LAN.")); return; }
+            request("connect");
+        });
+        disconnect_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){request("disconnect");});
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){clear_live("Sem leitura LAN recente.");},expiry.GetId());
     }
-
-    void clear_inventory(const wxString& message)
-    {
-        expiry.Stop();
-        status->SetLabel(message);
-        rows->SetLabel("");
-        Layout();
-    }
-
     void update_inventory()
     {
-        clear_inventory("Sem leitura LAN recente. Consulte a Combo 7 pelo Conn e clique em Atualizar.");
-        profile->SetLabel("");
-        try {
-            wxString session;
-            if (!wxGetApp().preset_bundle || !wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session))
-                throw std::runtime_error("session");
-            const auto printer = wxGetApp().preset_bundle->printers.get_edited_preset().name;
-            profile->SetLabel(wxString("Perfil em Preparar    ") + from_u8(printer));
-            Layout();
-            auto reply = exchange_master(session, {{"action","lan_slots"},{"device","IMP-000002"},{"printer",printer}});
-            if (!reply.at("ok").get<bool>()) throw std::runtime_error("conn");
-            const auto& reading = reply.at("reading");
-            if (reading.is_null()) return;
-            if (!reading.at("matches").get<bool>()) {
-                clear_inventory("Confira o modelo e o bico selecionados em Preparar.");
-                return;
-            }
-            const double sample = reading.at("sample").get<double>();
-            const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-            const double remaining = 90.0 - (now - sample);
-            if (!(remaining > 0 && remaining <= 90)) return;
-            wxString list;
-            bool external = false;
-            for (const auto& slot : reading.at("slots")) {
-                auto location = slot.at("location").get<std::string>();
-                external |= location == "Externo";
-                auto material = slot.at("material").get<std::string>();
-                auto name = slot.at("name").get<std::string>();
-                list += from_u8(location) + "      " + (material.empty() ? wxString("Dados incompletos") :
-                    from_u8(material + "   " + slot.at("hex").get<std::string>())) + "      " +
-                    (name.empty() ? wxString("Perfil Master a identificar") : from_u8(name)) + "\n\n";
-            }
-            if (list.empty()) list = "Nenhum filamento confirmado.\n\n";
-            if (!external) list += "Carretel externo sem leitura confirmada.";
-            rows->SetLabel(list);
-            status->SetLabel(wxString("Leitura local do Conn    ") + wxDateTime(static_cast<time_t>(sample)).Format("%H:%M:%S"));
-            expiry.StartOnce(1 + static_cast<int>(remaining * 1000));
-            Layout();
-        } catch (...) {
-            clear_inventory(wxString::FromUTF8("Conn indisponível. Confira a sessão de QA."));
+        wxString dir;
+        if (!watcher && wxGetEnv("STUDIO3D_EVENTS20",&dir)) {
+            watcher.reset(new wxFileSystemWatcher());
+            watcher->Bind(wxEVT_FSWATCHER,[this](wxFileSystemWatcherEvent&){
+                if (IsShownOnScreen()) request("read");
+            });
+            watcher->Add(wxFileName::DirName(dir),wxFSW_EVENT_CREATE | wxFSW_EVENT_MODIFY);
         }
+        request("read");
     }
 };
 } // namespace baleia_qa
