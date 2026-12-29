@@ -41,6 +41,9 @@
 #include <wx/timer.h>
 #include <wx/choice.h>
 #include <wx/gauge.h>
+#include <wx/dcclient.h>
+#include <wx/dialog.h>
+#include <wx/image.h>
 #include <wx/scrolwin.h>
 #include <wx/msgdlg.h>
 #include <wx/textctrl.h>
@@ -1536,6 +1539,131 @@ class ConnDevicePage final : public wxScrolledWindow {
         ticket.clear();
         for (auto* b : {pause_btn,resume_btn,stop_btn}) b->Disable();
     }
+    wxButton* skip_btn;
+    wxStaticText* map_hint;
+    wxTimer map_timeout;
+    std::string plate_job, plate_key, waiting_job;
+    bool waiting=false;
+    nlohmann::json plate_rpc(const std::string& verb, const std::string& key, int id=0)
+    {
+        wxString session;
+        if (!wxGetEnv("STUDIO3D_BALEIA_QA_SESSION",&session)) throw std::runtime_error("session");
+        return exchange_master(session,{{"action","fleet20"},{"verb",verb},{"device",selected},
+            {"map_id",key},{"ticket",ticket},{"job",plate_job},{"object_id",std::to_string(id)}});
+    }
+    void map_status(const wxString& msg)
+    {
+        waiting=false;
+        map_timeout.Stop();
+        map_hint->SetLabel(msg);
+        skip_btn->Enable(!plate_job.empty());
+        Layout();
+    }
+    void load_plate()
+    {
+        if(waiting || plate_job.empty()) return;
+        try {
+            if(plate_rpc("prepare_map","").at("ok").get<bool>()){
+                waiting=true;
+                waiting_job=plate_job;
+                skip_btn->Disable();
+                map_hint->SetLabel(str("Lendo o mapa da placa..."));
+                map_timeout.StartOnce(60000);
+                Layout();
+                return;
+            }
+        } catch (...) {}
+        map_status(str("Confira a conexão e o trabalho atual."));
+    }
+    void show_plate(const std::string key)
+    {
+        if(!waiting || plate_job!=waiting_job || plate_key!=key) return;
+        map_status("");
+        try {
+            const auto response=plate_rpc("map",key);
+            const auto& data=response.at("plate");
+            const auto saved=ticket, machine=selected, name=plate_job;
+            const int w=data.at("w").get<int>(), h=data.at("h").get<int>();
+            auto parts=data.at("ids").get<std::vector<int>>();
+            auto labels=data.at("names").get<std::vector<std::string>>();
+            auto used=data.at("omitted").get<std::vector<int>>();
+            for(const auto& x:response.at("excluded")) used.push_back(x.get<int>());
+            auto excluded=[&](int id){return std::find(used.begin(),used.end(),id)!=used.end();};
+            const int left=static_cast<int>(std::count_if(parts.begin(),parts.end(),[&](int id){return !excluded(id);}));
+            const bool allow=response.at("allow").get<bool>() && !saved.empty() && left>1;
+            auto raw=wxBase64Decode(str(data.at("pixels").get<std::string>()));
+            if(w<1 || h<1 || w>640 || h>640 || raw.GetDataLen()!=size_t(w*h) || parts.empty() || parts.size()!=labels.size())
+                throw std::runtime_error("map");
+            const auto* pixels=static_cast<const unsigned char*>(raw.GetData());
+            wxDialog dialog(this,wxID_ANY,str("Pular objeto"),wxDefaultPosition,wxDefaultSize,wxDEFAULT_DIALOG_STYLE);
+            const int pad=FromDIP(12);
+            auto* root=new wxBoxSizer(wxVERTICAL);
+            auto* header=new wxStaticText(&dialog,wxID_ANY,machines->GetStringSelection()+wxString::Format("    /    Placa %d    /    %d ",data.at("plate").get<int>(),int(parts.size()))+"objetos");
+            header->SetFont(GetFont().Bold());
+            root->Add(header,0,wxALL,pad);
+            int side=FromDIP(390);
+            auto* canvas=new wxPanel(&dialog,wxID_ANY,wxDefaultPosition,wxSize(side,side));
+            root->Add(canvas,0,wxLEFT|wxRIGHT,pad);
+            auto* info=new wxStaticText(&dialog,wxID_ANY,str("Clique na peça para identificá-la."),wxDefaultPosition,wxSize(side,FromDIP(28)),wxST_ELLIPSIZE_END);
+            root->Add(info,0,wxALL,pad);
+            auto* tip=new wxStaticText(&dialog,wxID_ANY,allow?str("Laranja: peça selecionada. Cinza: já pulada."):
+                (left<=1?str("Só resta uma peça. Não é possível pulá-la."):str("Somente consulta. Sem impressão ativa confirmada.")));
+            tip->Wrap(side);
+            root->Add(tip,0,wxLEFT|wxRIGHT,pad);
+            auto* buttons=new wxBoxSizer(wxHORIZONTAL);
+            auto* close=new wxButton(&dialog,wxID_CANCEL,"Fechar");
+            auto* send=new wxButton(&dialog,wxID_ANY,str("Pular objeto selecionado"));
+            send->Disable();
+            buttons->Add(close,0,wxRIGHT,pad);
+            buttons->Add(send);
+            root->Add(buttons,0,wxALIGN_RIGHT|wxALL,pad);
+            int chosen=-1;
+            wxBitmap bitmap;
+            auto render=[&](){
+                wxImage image(w,h);
+                auto* rgb=image.GetData();
+                for(int i=0;i<w*h;++i){
+                    int j=int(pixels[i])-1;
+                    unsigned color=0x20272e;
+                    if(j>=0 && j<int(parts.size())) color=excluded(parts[j])?0x697079:j==chosen?0xff993e:0x41c5b3;
+                    rgb[i*3]=static_cast<unsigned char>(color>>16);
+                    rgb[i*3+1]=static_cast<unsigned char>(color>>8);
+                    rgb[i*3+2]=static_cast<unsigned char>(color);
+                }
+                bitmap=wxBitmap(image.Scale(side,side,wxIMAGE_QUALITY_NEAREST));
+                canvas->Refresh();
+            };
+            canvas->Bind(wxEVT_PAINT,[&](wxPaintEvent&){
+                wxPaintDC dc(canvas);
+                if(bitmap.IsOk()) dc.DrawBitmap(bitmap,0,0);
+            });
+            canvas->Bind(wxEVT_LEFT_DOWN,[&](wxMouseEvent& e){
+                int x=e.GetX(),y=e.GetY();
+                if(x<0||x>=side||y<0||y>=side) return;
+                chosen=int(pixels[(y*h/side)*w+x*w/side])-1;
+                const bool ok=chosen>=0 && chosen<int(parts.size());
+                send->Enable(ok && allow && !excluded(parts[chosen]));
+                info->SetLabel(ok?wxString::Format("#%d   ",parts[chosen])+str(labels[chosen]):str("Clique na peça para identificá-la."));
+                render();
+            });
+            send->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
+                if(!allow||chosen<0||chosen>=int(parts.size())||excluded(parts[chosen]))return;
+                wxMessageDialog ask(&dialog,str("Pular somente esta peça?\n\n")+machines->GetStringSelection()+"\n"+str(name)+"\n"+info->GetLabel()+str("\n\nAs demais continuarão. Esta ação não pode ser desfeita."),str("Confirmar objeto"),wxYES_NO|wxNO_DEFAULT|wxICON_WARNING);
+                if(ask.ShowModal()==wxID_YES)dialog.EndModal(wxID_OK);
+            });
+            render();
+            dialog.SetSizerAndFit(root);
+            dialog.CentreOnParent();
+            if(dialog.ShowModal()!=wxID_OK || !allow || chosen<0 || chosen>=int(parts.size())) return;
+            if(plate_job!=name || selected!=machine || ticket!=saved || plate_key!=key ||
+               !plate_rpc("skip",key,parts[chosen]).at("ok").get<bool>()){
+                map_status(str("A placa mudou ou a leitura venceu. Confira novamente."));
+                return;
+            }
+            map_status(str("Aguardando confirmação da impressora."));
+        } catch (...) {map_status(str("Mapa indisponível. Confira a placa."));}
+    }
+
     void confirm_action(std::string verb,wxString title)
     {
         if(ticket.empty()) return;
@@ -1559,6 +1687,8 @@ class ConnDevicePage final : public wxScrolledWindow {
         status->SetLabel(label);
         disable();
         for(auto* v:metrics) v->SetLabel("--");
+        waiting=false; map_timeout.Stop(); plate_key.clear(); plate_job.clear();
+        skip_btn->Disable(); map_hint->SetLabel("");
         job->SetLabel("Aguardando dados da impressora");
         detail->SetLabel("--"); notice->SetLabel(""); bar->SetValue(0);
         for(int i=0;i<5;++i) set_slot(i,"Sem leitura");
@@ -1646,6 +1776,20 @@ class ConnDevicePage final : public wxScrolledWindow {
                 stop_btn->Enable(paused||running);
                 limit.StartOnce(1+static_cast<int>((remaining-60)*1000));
             }
+            const auto new_key=field("map_id");
+            const auto msg=field("map_note");
+            plate_job=field("job");
+            if(waiting && waiting_job!=plate_job) map_status(str("Trabalho alterado."));
+            if(waiting && !new_key.empty() && new_key!=plate_key) {
+                CallAfter([this,new_key]{show_plate(new_key);});
+            } else if(waiting && !msg.empty() && msg.find("Lendo")!=0 && new_key.empty()) {
+                map_status(str(msg));
+            }
+            plate_key=new_key;
+            if(!waiting) map_hint->SetLabel(str(msg));
+            skip_btn->Enable(!waiting && !plate_job.empty());
+            skip_btn->SetLabel((field("estado")=="RUNNING"||field("estado")=="PAUSE")?
+                str("Pular objeto"):str("Pular objeto   /   Ver mapa da placa"));
             const auto& reading=result.at("reading");
             bool valid=!reading.is_null()&&reading.at("matches").get<bool>();
             for(int i=0;i<5;++i) set_slot(i,str(valid?(i==4?"Sem confirmação":"Vazio"):
@@ -1667,7 +1811,7 @@ class ConnDevicePage final : public wxScrolledWindow {
         }
     }
 public:
-    explicit ConnDevicePage(wxWindow* parent) : wxScrolledWindow(parent), limit(this), expiry(this)
+    explicit ConnDevicePage(wxWindow* parent) : wxScrolledWindow(parent), limit(this), expiry(this), map_timeout(this)
     {
         const int pad=FromDIP(18),gap=FromDIP(10);
         SetScrollRate(gap,gap);
@@ -1736,6 +1880,12 @@ public:
         detail=label(left,"--");
         work->Add(detail,0,wxLEFT|wxRIGHT|wxEXPAND,pad);
         work->AddStretchSpacer();
+        skip_btn=new wxButton(left,wxID_ANY,str("Pular objeto"));
+        work->Add(skip_btn,0,wxLEFT|wxRIGHT|wxTOP|wxEXPAND,pad);
+        map_hint=label(left,"");
+        work->Add(map_hint,0,wxALL|wxEXPAND,pad);
+        skip_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){load_plate();});
+        Bind(wxEVT_TIMER,[this](wxTimerEvent&){map_status(str("Tempo esgotado ao ler a placa."));},map_timeout.GetId());
         notice=label(left,"");
         work->Add(notice,0,wxLEFT|wxRIGHT|wxEXPAND,pad);
         auto* buttons=new wxBoxSizer(wxHORIZONTAL);
