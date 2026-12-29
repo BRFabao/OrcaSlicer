@@ -1681,8 +1681,114 @@ class ConnDevicePage final : public wxScrolledWindow {
         chips[i]->SetBackgroundColour(color);
         chips[i]->Refresh();
     }
+    wxButton* manage[5];
+    wxStaticText* spool_status;
+    std::string spool_key;
+    void manage_slot(int index)
+    {
+        const auto title=str("Gerenciar filamento");
+        auto inform=[&](const wxString& msg){
+            wxMessageDialog box(this,msg,title,wxOK|wxICON_INFORMATION);
+            box.ShowModal();
+        };
+        try {
+            wxString session;
+            if(!wxGetEnv("STUDIO3D_BALEIA_QA_SESSION",&session)||spool_key.empty())return;
+            const auto key=spool_key,device=selected;
+            const auto printer=wxGetApp().preset_bundle->printers.get_edited_preset().name;
+            nlohmann::json req={{"action","spool25"},{"device",device},{"printer",printer},
+                {"index",std::to_string(index)},{"key",key},{"verb","inspect"}};
+            const auto data=exchange_master(session,req);
+            if(!data.at("ok").get<bool>()){inform(str(data.at("message").get<std::string>()));return;}
+            const auto& choices=data.at("choices");
+            const auto heading=machines->GetStringSelection()+"    /    "+str(data.at("label").get<std::string>());
+            auto current=data.at("current").get<std::string>();
+            if(current.empty()) current="Sem material e cor informados";
+            if(!data.at("present").get<bool>())current+="  (uso não confirmado)";
+            wxDialog dlg(this,wxID_ANY,title);
+            auto* column=new wxBoxSizer(wxVERTICAL);
+            const int pad=FromDIP(12);
+            auto line=[&](const wxString& value){
+                auto* text=new wxStaticText(&dlg,wxID_ANY,value);
+                column->Add(text,0,wxLEFT|wxRIGHT|wxTOP|wxEXPAND,pad);
+                return text;
+            };
+            line(heading+"    /    "+str(printer));
+            line(str("Na impressora: "+current));
+            line(str("Confira o rótulo do carretel e escolha o perfil Master correspondente."));
+            auto* list=new wxChoice(&dlg,wxID_ANY,wxDefaultPosition,FromDIP(wxSize(540,-1)));
+            for(const auto& item:choices)
+                list->Append(str(item.at("name").get<std::string>()+"    "+item.at("hex").get<std::string>()));
+            list->SetSelection(wxNOT_FOUND);
+            column->Add(list,0,wxLEFT|wxRIGHT|wxTOP|wxEXPAND,pad);
+            auto* hint=line(str(choices.empty()?"Nenhum perfil disponível para este bico.":"Escolha um perfil para ver as opções."));
+            hint->SetMinSize(FromDIP(wxSize(540,48)));
+            const bool idle=data.at("idle").get<bool>(),editable=data.at("editable").get<bool>();
+            if(!editable)line(str(data.at("reason").get<std::string>()));
+            line(str("Identificar vale só nesta sessão, até uma troca detectada ou desconexão."));
+            auto* ops=new wxBoxSizer(wxHORIZONTAL);
+            auto* identify=new wxButton(&dlg,wxID_ANY,str("Identificar na Baleia"));
+            auto* remove=new wxButton(&dlg,wxID_ANY,str("Desfazer vínculo manual"));
+            auto* apply=new wxButton(&dlg,wxID_ANY,str("Alterar na impressora..."));
+            for(auto* b:{identify,remove,apply})ops->Add(b,0,wxRIGHT,pad);
+            column->Add(ops,0,wxLEFT|wxTOP,pad);
+            auto* bottom=new wxBoxSizer(wxHORIZONTAL);
+            auto* create=new wxButton(&dlg,wxID_ANY,str("Cadastrar filamento..."));
+            bottom->Add(create);bottom->AddStretchSpacer();
+            bottom->Add(new wxButton(&dlg,wxID_CANCEL,"Fechar"));
+            column->Add(bottom,0,wxALL|wxEXPAND,pad);
+            identify->Disable();apply->Disable();
+            remove->Enable(idle&&data.at("temporary").get<bool>());
+            list->Bind(wxEVT_CHOICE,[&](wxCommandEvent& e){
+                const auto& item=choices.at(e.GetSelection());
+                bool match=item.at("match").get<bool>(),safe=item.at("compatible").get<bool>();
+                identify->Enable(idle&&match);
+                apply->Enable(editable&&safe);
+                hint->SetLabel(str(std::string(match?"Material e cor conferem. Confira também o fabricante.":
+                    "Sem correspondência confirmada. Confira o carretel físico.")+"\n"+
+                    (safe?"Faixa do perfil: "+std::to_string(item.at("low").get<int>())+" a "+
+                    std::to_string(item.at("high").get<int>())+" °C":"Perfil indisponível para gravação.")));
+            });
+            std::string verb;
+            identify->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){verb="bind";dlg.EndModal(wxID_OK);});
+            remove->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){verb="unbind";dlg.EndModal(wxID_OK);});
+            create->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){verb="create";dlg.EndModal(wxID_OK);});
+            apply->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
+                const auto& item=choices.at(list->GetSelection());
+                wxMessageDialog ask(&dlg,heading+str("\n\nAtual: "+current+"\nNovo: ")+list->GetStringSelection()+
+                    str("\nFaixa: "+std::to_string(item.at("low").get<int>())+" a "+std::to_string(item.at("high").get<int>())+
+                    " °C\n\nIsso altera o cadastro na impressora, sem mover o filamento.\nO carretel físico confere e deseja gravar?"),
+                    str("Confirmar alteração"),wxYES_NO|wxNO_DEFAULT|wxICON_WARNING);
+                if(ask.ShowModal()==wxID_YES){verb="write";dlg.EndModal(wxID_OK);}
+            });
+            dlg.SetSizerAndFit(column);
+            dlg.CentreOnParent();
+            if(dlg.ShowModal()!=wxID_OK||verb.empty())return;
+            if(verb=="create"){
+                CreateFilamentPresetDialog create_dialog(this);
+                create_dialog.ShowModal();
+                request("read");
+                return;
+            }
+            if(key!=spool_key||device!=selected||printer!=wxGetApp().preset_bundle->printers.get_edited_preset().name){
+                inform(str("A leitura mudou. Confira a posição novamente."));return;
+            }
+            req["verb"]=verb;
+            if(verb!="unbind"){
+                const auto& item=choices.at(list->GetSelection());
+                req["id"]=item.at("id");req["revision"]=item.at("revision");
+            }
+            auto reply=exchange_master(session,req);
+            request("read");
+            inform(str(reply.at("message").get<std::string>()));
+        } catch (...) {inform(str("Não foi possível confirmar a operação. Confira a posição antes de usar."));}
+    }
+
     void clear_live(const wxString& label)
     {
+        spool_key.clear();
+        for(auto* b:manage)b->Disable();
+        spool_status->SetLabel("");
         expiry.Stop();
         status->SetLabel(label);
         disable();
@@ -1794,10 +1900,14 @@ class ConnDevicePage final : public wxScrolledWindow {
             bool valid=!reading.is_null()&&reading.at("matches").get<bool>();
             for(int i=0;i<5;++i) set_slot(i,str(valid?(i==4?"Sem confirmação":"Vazio"):
                 (reading.is_null()?"Sem leitura":"Confira o modelo e o bico em Preparar")));
+            spool_key=valid&&remaining>60?field("spool_key"):std::string();
+            spool_status->SetLabel(str(field("spool_note").empty()?field("spool_reason"):field("spool_note")));
+            for(int i=0;i<5;++i)manage[i]->Enable(i==4&&!spool_key.empty());
             if(valid) for(const auto& slot:reading.at("slots")){
                 auto loc=slot.at("location").get<std::string>();
                 int i=loc=="Externo"?4:loc=="AMS Lite 1"?0:loc=="AMS Lite 2"?1:loc=="AMS Lite 3"?2:loc=="AMS Lite 4"?3:-1;
                 if(i<0)continue;
+                manage[i]->Enable(!spool_key.empty());
                 auto hex=slot.at("hex").get<std::string>(),name=slot.at("name").get<std::string>(),mat=slot.at("material").get<std::string>();
                 wxColour color(98,106,111);
                 if(hex.size()==7)color.Set(str(hex));
@@ -1909,8 +2019,13 @@ public:
             slots[i]=label(right,"");
             slots[i]->SetMinSize(FromDIP(wxSize(200,42)));
             row->Add(slots[i],1,wxALIGN_CENTER_VERTICAL);
+            manage[i]=new wxButton(right,wxID_ANY,"Gerenciar");
+            manage[i]->Bind(wxEVT_BUTTON,[this,i](wxCommandEvent&){manage_slot(i);});
+            row->Add(manage[i],0,wxLEFT|wxALIGN_CENTER_VERTICAL,gap);
             supply->Add(row,0,wxLEFT|wxRIGHT|wxBOTTOM|wxEXPAND,pad);
         }
+        spool_status=label(right,"");
+        supply->Add(spool_status,0,wxLEFT|wxRIGHT|wxBOTTOM|wxEXPAND,pad);
         SetSizer(root);
         clear_live("Consultando o Conn...");
         pause_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){confirm_action("pause",str("Pausar impressão"));});
