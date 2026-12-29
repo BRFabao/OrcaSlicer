@@ -240,7 +240,7 @@ void AMSMaterialsSetting::create()
 
     // Orca: link to the Orca Slicer pressure-advance wiki (region-agnostic).
     m_wiki_ctrl = new Button(this, "", "toolbar_wiki", 0, 15);
-    auto wiki_url = "https://www.orcaslicer.com/wiki/pressure_advance_calib";
+    auto wiki_url = "https://www.orcaslicer.com/wiki/calibration/pressure_advance_calib";
     m_wiki_ctrl->SetToolTip(_L("Wiki Guide") + "\n" + wiki_url);
     m_wiki_ctrl->SetStyle(ButtonStyle::Confirm, ButtonType::Circle);
     m_wiki_ctrl->SetCanFocus(false);
@@ -1246,10 +1246,36 @@ void AMSMaterialsSetting::rebuild_filament_dropdown_items(const std::string& sel
         append_header(_L("Favorite filaments"));
         for (const wxString& name : favorites)
             append_filament(name);
-        append_header(_L("All filaments"));
     }
-    for (const wxString& name : m_sorted_filament_items)
-        append_filament(name);
+    // Keep the existing compatibility filter and order within a manufacturer.
+    std::map<wxString, wxString> labels;
+    for (const auto& entry : map_filament_items) {
+        const auto& vendor = entry.second.vendor;
+        labels.emplace(vendor.Lower(), vendor);
+    }
+    std::map<wxString, std::vector<wxString>> groups;
+    for (const auto& name : m_sorted_filament_items) {
+        auto key = map_filament_items.at(name).vendor.Lower();
+        // Older custom presets often inherit Generic. Use a known leading brand
+        // for the menu only; never change the preset, ID, material or calibration.
+        if (key.empty() || key == "generic") {
+            const auto lower = name.Lower();
+            wxString longest;
+            for (const auto& brand : labels) {
+                if (brand.first != "generic" && brand.first.size() > longest.size() &&
+                    lower.StartsWith(brand.first + " "))
+                    longest = brand.first;
+            }
+            if (!longest.empty()) key = longest;
+        }
+        groups[key].push_back(name);
+    }
+    for (const auto& group : groups) {
+        const auto& vendor = labels.at(group.first);
+        append_header(vendor.empty() ? wxString::FromUTF8("Sem fabricante") : vendor);
+        for (const auto& name : group.second)
+            append_filament(name);
+    }
 
     int selection_idx = -1;
     if (!selected_filament_id.empty()) {
@@ -1364,6 +1390,8 @@ void AMSMaterialsSetting::Popup(wxString filament, wxString sn, wxString temp_mi
             FilamentInfos filament_infos;
             filament_infos.filament_id = filament_it->filament_id;
             filament_infos.setting_id  = filament_it->setting_id;
+            filament_infos.vendor = query_filament_vendors.at(alias);
+            filament_infos.vendor.Trim(true).Trim(false);
             map_filament_items[alias]  = filament_infos;
 
             if (filament_it->filament_id == ams_filament_id) {

@@ -1544,10 +1544,30 @@ class ConnDevicePage final : public wxScrolledWindow {
     wxTimer map_timeout;
     std::string plate_job, plate_key, waiting_job;
     bool waiting=false;
+    wxDialog* native_dialog=nullptr;
+    wxStaticText* native_hint=nullptr;
+    bool plate_session(wxString& session) const
+    {
+        return wxGetEnv(native_dialog ? "STUDIO3D_SKIP_SESSION" : "STUDIO3D_BALEIA_QA_SESSION", &session)
+            && !session.empty();
+    }
+    bool native_match(bool sending) const
+    {
+        if (!native_dialog) return true;
+        wxString serial;
+        auto* manager=wxGetApp().getDeviceManager();
+        auto* printer=manager ? manager->get_selected_machine() : nullptr;
+        if (!printer || !printer->is_connected() || !printer->is_lan_mode_printer() ||
+            !wxGetEnv("STUDIO3D_SKIP_MACHINE",&serial) || serial.empty() ||
+            serial!=str(printer->get_dev_id()) || selected!="IMP-000002") return false;
+        if (!sending) return true;
+        return !plate_job.empty() && printer->subtask_name==plate_job &&
+            (printer->print_status=="RUNNING" || printer->print_status=="PAUSE");
+    }
     nlohmann::json plate_rpc(const std::string& verb, const std::string& key, int id=0)
     {
         wxString session;
-        if (!wxGetEnv("STUDIO3D_BALEIA_QA_SESSION",&session)) throw std::runtime_error("session");
+        if (!plate_session(session) || !native_match(verb=="skip")) throw std::runtime_error("session");
         return exchange_master(session,{{"action","fleet20"},{"verb",verb},{"device",selected},
             {"map_id",key},{"ticket",ticket},{"job",plate_job},{"object_id",std::to_string(id)}});
     }
@@ -1556,6 +1576,7 @@ class ConnDevicePage final : public wxScrolledWindow {
         waiting=false;
         map_timeout.Stop();
         map_hint->SetLabel(msg);
+        if(native_hint && !msg.empty())native_hint->SetLabel(msg);
         skip_btn->Enable(!plate_job.empty());
         Layout();
     }
@@ -1590,12 +1611,12 @@ class ConnDevicePage final : public wxScrolledWindow {
             for(const auto& x:response.at("excluded")) used.push_back(x.get<int>());
             auto excluded=[&](int id){return std::find(used.begin(),used.end(),id)!=used.end();};
             const int left=static_cast<int>(std::count_if(parts.begin(),parts.end(),[&](int id){return !excluded(id);}));
-            const bool allow=response.at("allow").get<bool>() && !saved.empty() && left>1;
+            const bool allow=response.at("allow").get<bool>() && !saved.empty() && left>1 && native_match(true);
             auto raw=wxBase64Decode(str(data.at("pixels").get<std::string>()));
             if(w<1 || h<1 || w>640 || h>640 || raw.GetDataLen()!=size_t(w*h) || parts.empty() || parts.size()!=labels.size())
                 throw std::runtime_error("map");
             const auto* pixels=static_cast<const unsigned char*>(raw.GetData());
-            wxDialog dialog(this,wxID_ANY,str("Pular objeto"),wxDefaultPosition,wxDefaultSize,wxDEFAULT_DIALOG_STYLE);
+            wxDialog dialog(native_dialog ? static_cast<wxWindow*>(native_dialog) : static_cast<wxWindow*>(this),wxID_ANY,str("Pular objeto"),wxDefaultPosition,wxDefaultSize,wxDEFAULT_DIALOG_STYLE);
             const int pad=FromDIP(12);
             auto* root=new wxBoxSizer(wxVERTICAL);
             auto* header=new wxStaticText(&dialog,wxID_ANY,machines->GetStringSelection()+wxString::Format("    /    Placa %d    /    %d ",data.at("plate").get<int>(),int(parts.size()))+"objetos");
@@ -1786,6 +1807,7 @@ class ConnDevicePage final : public wxScrolledWindow {
 
     void clear_live(const wxString& label)
     {
+        if(native_hint)native_hint->SetLabel(label);
         spool_key.clear();
         for(auto* b:manage)b->Disable();
         spool_status->SetLabel("");
@@ -1805,7 +1827,7 @@ class ConnDevicePage final : public wxScrolledWindow {
     {
         wxString session;
         try {
-            if (!wxGetApp().preset_bundle || !wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &session))
+            if (!wxGetApp().preset_bundle || !plate_session(session))
                 throw std::runtime_error("session");
             const auto printer = wxGetApp().preset_bundle->printers.get_edited_preset().name;
             nlohmann::json req = {{"action","fleet20"},{"verb",verb},{"printer",printer},{"device",selected}};
@@ -1887,12 +1909,20 @@ class ConnDevicePage final : public wxScrolledWindow {
             plate_job=field("job");
             if(waiting && waiting_job!=plate_job) map_status(str("Trabalho alterado."));
             if(waiting && !new_key.empty() && new_key!=plate_key) {
-                CallAfter([this,new_key]{show_plate(new_key);});
+                CallAfter([this,new_key]{
+                    if(native_dialog && !native_dialog->IsModal())return;
+                    if(!waiting || plate_key!=new_key)return;
+                    show_plate(new_key);
+                    if(native_dialog && native_dialog->IsModal() && native_hint->GetLabel()==str("Lendo o mapa da placa..."))
+                        native_dialog->EndModal(wxID_CANCEL);
+                });
             } else if(waiting && !msg.empty() && msg.find("Lendo")!=0 && new_key.empty()) {
                 map_status(str(msg));
             }
             plate_key=new_key;
             if(!waiting) map_hint->SetLabel(str(msg));
+            if(native_hint && !waiting && !msg.empty() && msg.find("Lendo")!=0)
+                native_hint->SetLabel(str(msg));
             skip_btn->Enable(!waiting && !plate_job.empty());
             skip_btn->SetLabel((field("estado")=="RUNNING"||field("estado")=="PAUSE")?
                 str("Pular objeto"):str("Pular objeto   /   Ver mapa da placa"));
@@ -2046,19 +2076,51 @@ public:
         disconnect_btn->Bind(wxEVT_BUTTON,[this](wxCommandEvent&){request("disconnect");});
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){clear_live("Sem leitura LAN recente.");},expiry.GetId());
     }
+    void begin_native(wxDialog* window, wxStaticText* hint)
+    {
+        native_dialog=window;
+        native_hint=hint;
+        Hide();
+        if(!native_match(false)){
+            hint->SetLabel(str("Selecione a Combo 7 conectada em LAN para consultar a placa."));
+            return;
+        }
+        update_inventory();
+        if(plate_job.empty()){
+            hint->SetLabel(str("O Conn ainda não confirmou um trabalho da Combo 7."));
+            return;
+        }
+        hint->SetLabel(str("Lendo o mapa da placa..."));
+        load_plate();
+    }
     void update_inventory()
     {
         wxString dir;
         if (!watcher && wxGetEnv("STUDIO3D_EVENTS20",&dir)) {
             watcher.reset(new wxFileSystemWatcher());
             watcher->Bind(wxEVT_FSWATCHER,[this](wxFileSystemWatcherEvent&){
-                if (IsShownOnScreen()) request("read");
+                if (native_dialog ? native_dialog->IsModal() : IsShownOnScreen()) request("read");
             });
             watcher->Add(wxFileName::DirName(dir),wxFSW_EVENT_CREATE | wxFSW_EVENT_MODIFY);
         }
         request("read");
     }
 };
+
+// Keep the native monitor visible and use the same Conn job ticket and map as QA25.
+void open_native_plate(wxWindow* parent)
+{
+    wxDialog dialog(parent,wxID_ANY,wxString::FromUTF8("Pular objeto"));
+    auto* layout=new wxBoxSizer(wxVERTICAL);
+    auto* hint=new wxStaticText(&dialog,wxID_ANY,"",wxDefaultPosition,dialog.FromDIP(wxSize(460,46)));
+    layout->Add(hint,0,wxALL,dialog.FromDIP(16));
+    layout->Add(new wxButton(&dialog,wxID_CANCEL,"Fechar"),0,wxALIGN_RIGHT|wxRIGHT|wxBOTTOM,dialog.FromDIP(16));
+    auto* state=new ConnDevicePage(&dialog);
+    state->begin_native(&dialog,hint);
+    dialog.SetSizerAndFit(layout);
+    dialog.CentreOnParent();
+    dialog.ShowModal();
+}
 } // namespace baleia_qa
 
 void MainFrame::init_tabpanel() {

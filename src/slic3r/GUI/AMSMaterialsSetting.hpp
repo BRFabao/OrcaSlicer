@@ -239,6 +239,7 @@ protected:
     TextInput*       m_readonly_filament;
 
     struct FilamentInfos {
+        wxString vendor;
         std::string filament_id;
         std::string setting_id;
     };

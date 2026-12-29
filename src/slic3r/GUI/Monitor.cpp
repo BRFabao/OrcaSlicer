@@ -19,6 +19,7 @@
 #include <wx/app.h>
 #include <wx/bookctrl.h>
 #include <wx/button.h>
+#include <wx/utils.h>
 #include <wx/event.h>
 #include <wx/gdicmn.h>
 #include <wx/panel.h>
@@ -60,6 +61,8 @@ using json = nlohmann::json;
 
 namespace Slic3r {
 namespace GUI {
+
+namespace baleia_qa { void open_native_plate(wxWindow* parent); }
 
 #define REFRESH_INTERVAL       1000
 
@@ -228,6 +231,18 @@ void MonitorPanel::init_tabpanel()
         m_hms_panel = new HMSPanel(m_tabpanel);
         m_tabpanel->AddPage(m_hms_panel, _L("Assistant(HMS)"), false);
 
+        wxString session;
+        if (wxGetEnv("STUDIO3D_SKIP_SESSION", &session) && !session.empty()) {
+            auto* sidebar = m_tabpanel->GetBtnsListCtrl();
+            auto* skip = new Button(sidebar, wxString::FromUTF8("Pular objeto"));
+            skip->SetStyle(ButtonStyle::Regular, ButtonType::Choice);
+            skip->SetMinSize(FromDIP(wxSize(150, 36)));
+            skip->SetToolTip(wxString::FromUTF8("Ver a placa e escolher a peça a pular"));
+            skip->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { baleia_qa::open_native_plate(this); });
+            auto* layout = sidebar->GetSizer();
+            layout->Insert(layout->GetItemCount() - 1, skip, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
+            sidebar->Layout();
+        }
         std::string network_ver = Slic3r::NetworkAgent::get_version();
         if (!network_ver.empty()) {
             m_tabpanel->SetFooterText(wxString::Format(_L("Network plug-in v%s"), network_ver));
