@@ -240,6 +240,7 @@ protected:
 
     struct FilamentInfos {
         wxString vendor;
+        bool menu_visible{false};
         std::string filament_id;
         std::string setting_id;
     };

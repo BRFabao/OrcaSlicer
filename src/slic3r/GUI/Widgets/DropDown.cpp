@@ -34,6 +34,24 @@
 wxDEFINE_EVENT(EVT_DISMISS, wxCommandEvent);
 wxDEFINE_EVENT(EVT_DROPDOWN_ITEM_ACTION, wxCommandEvent);
 
+// Short names are only for the AMS vendor submenu. Keep the full alias in
+// the closed combo, shortcuts, tooltips and selection events.
+static wxString row_label_for_menu(const DropDown::Item& item, const wxString& group)
+{
+    if (group.IsEmpty())
+        return item.group_key.IsEmpty() ? item.text : item.group_label;
+    if (group.StartsWith("ams:vendor:") && !item.group_label.empty()) {
+        const auto length = item.group_label.size();
+        if (item.text.size() > length && item.text.Left(length).CmpNoCase(item.group_label) == 0 &&
+            item.text.Mid(length, 1) == " ") {
+            wxString short_name = item.text.Mid(length);
+            short_name.Trim(false);
+            if (!short_name.empty()) return short_name;
+        }
+    }
+    return item.text;
+}
+
 BEGIN_EVENT_TABLE(DropDown, PopupWindow)
 
 EVT_LEFT_DOWN(DropDown::mouseDown)
@@ -455,10 +473,8 @@ void DropDown::render(wxDC &dc)
             pt.x += size2.x + 5;
             pt.y = rcContent.y;
         }
-        auto text = group.IsEmpty()
-                        ? (item.group_key.IsEmpty() ? item.text : item.group_label)
-                        : item.text;
-        if (item.action_icon.IsOk()) {
+        auto text = row_label_for_menu(item, group);
+        if (item.action_icon.IsOk() && (!group.IsEmpty() || item.group_key.IsEmpty())) {
             auto action_size = GetBmpSize(item.action_icon);
             wxPoint action_pt(action_column.second - action_size.x - FromDIP(8),
                               rcContent.y + (rcContent.height - action_size.y) / 2);
@@ -586,9 +602,7 @@ void DropDown::messureSize()
         ++count;
         wxSize size1;
         if (!text_off) {
-            auto text = group.IsEmpty()
-                        ? (item.group_key.IsEmpty() ? item.text : item.group_label)
-                        : item.text;
+            auto text = row_label_for_menu(item, group);
             size1 = dc.GetMultiLineTextExtent(text);
             if (group.IsEmpty() && !item.group_key.IsEmpty())
                 size1.x += 5 + arrow_bitmap.GetBmpWidth();
@@ -601,7 +615,7 @@ void DropDown::messureSize()
                 size1.x += size2.x + (text_off ? 0 : 5);
             }
         }
-        if (item.action_icon.IsOk())
+        if (item.action_icon.IsOk() && (!group.IsEmpty() || item.group_key.IsEmpty()))
             actionIconWidth = std::max(actionIconWidth, GetBmpSize(item.action_icon).x);
         if (size1.x > textSize.x) textSize = size1;
     }
@@ -635,7 +649,7 @@ void DropDown::messureSize()
         }
     }
     szContent.y *= std::min((size_t) 15, std::max(count, (size_t) 1));
-    szContent.y += items.size() > 15 ? rowSize.y / 2 : 0;
+    szContent.y += count > 15 ? rowSize.y / 2 : 0;
     wxWindow::SetSize(szContent);
 #ifdef __WXGTK__
     // Gtk has a wrapper window for popup widget

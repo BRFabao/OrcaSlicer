@@ -822,6 +822,9 @@ sCheckFilamentInfo(PresetBundle*      preset_bundle,
     return result;
 }
 
+// Session history, separate from calibration and the physical tray state.
+static std::vector<std::string> ams_recent_choices;
+
 void AMSMaterialsSetting::on_select_ok(wxCommandEvent &event)
 {
     if (!obj)
@@ -910,6 +913,13 @@ void AMSMaterialsSetting::on_select_ok(wxCommandEvent &event)
     if (m_is_third) {
         obj->command_ams_filament_settings(ams_id, slot_id, ams_filament_id, ams_setting_id, tray_color, m_filament_type, nozzle_temp_min_int, nozzle_temp_max_int,
                                            tray_colors, tray_ctype);
+
+        if (!filament_id.empty()) {
+            auto& ids = ams_recent_choices;
+            ids.erase(std::remove(ids.begin(), ids.end(), filament_id), ids.end());
+            ids.insert(ids.begin(), filament_id);
+            if (ids.size() > 8) ids.resize(8);
+        }
 
         // Refresh the edited tray immediately while its MQTT acknowledgement is pending.
         DevAmsTray* tray = nullptr;
@@ -1214,39 +1224,31 @@ void AMSMaterialsSetting::rebuild_filament_dropdown_items(const std::string& sel
     std::vector<DropDown::Item> items;
     m_filament_list_items.clear();
 
-    auto append_header = [&items, this](const wxString& label) {
-        DropDown::Item item;
-        item.text = label;
-        item.style = DD_ITEM_STYLE_SPLIT_ITEM | DD_ITEM_STYLE_DISABLED;
-        items.push_back(item);
-        m_filament_list_items.push_back(FilamentListItem{});
-    };
-
-    auto append_filament = [&items, this](const wxString& name) {
-        auto info_it = map_filament_items.find(name);
-        if (info_it == map_filament_items.end())
-            return;
-
+    // Keep all original indices and IDs aligned with the combo, including shortcuts.
+    auto append_filament = [&items, this](const wxString& name, const wxString& key, const wxString& label) {
+        const auto& info = map_filament_items.at(name);
         DropDown::Item item;
         item.text = name;
+        item.group_key = key;
+        item.group_label = label;
         items.push_back(item);
-        m_filament_list_items.push_back(FilamentListItem{info_it->second, true});
+        m_filament_list_items.push_back(FilamentListItem{info, true});
     };
 
-    // Favorites are listed again at the top under their own header. Without any, the list is the
-    // plain filament list.
-    const std::set<std::string> favorite_ids = load_favorite_filament_ids();
-    std::vector<wxString>       favorites;
-    for (const wxString& name : m_sorted_filament_items) {
-        auto info_it = map_filament_items.find(name);
-        if (info_it != map_filament_items.end() && favorite_ids.count(info_it->second.filament_id) > 0)
-            favorites.push_back(name);
+    // Only list recent choices that are compatible with this printer and nozzle.
+    for (const auto& id : ams_recent_choices) {
+        for (const auto& name : m_sorted_filament_items) {
+            if (map_filament_items.at(name).filament_id == id) {
+                append_filament(name, "ams:recent", wxString::FromUTF8("Usados recentemente"));
+                break;
+            }
+        }
     }
-    if (!favorites.empty()) {
-        append_header(_L("Favorite filaments"));
-        for (const wxString& name : favorites)
-            append_filament(name);
-    }
+    const auto favorite_ids = load_favorite_filament_ids();
+    for (const auto& name : m_sorted_filament_items)
+        if (favorite_ids.count(map_filament_items.at(name).filament_id))
+            append_filament(name, "ams:favorites", _L("Favorite filaments"));
+
     // Keep the existing compatibility filter and order within a manufacturer.
     std::map<wxString, wxString> labels;
     for (const auto& entry : map_filament_items) {
@@ -1270,12 +1272,27 @@ void AMSMaterialsSetting::rebuild_filament_dropdown_items(const std::string& sel
         }
         groups[key].push_back(name);
     }
+    // Do not discard presets for a connected printer absent from the wizard.
+    // One enabled preset promotes its entire brand to a single folder.
+    std::vector<wxString> other;
     for (const auto& group : groups) {
         const auto& vendor = labels.at(group.first);
-        append_header(vendor.empty() ? wxString::FromUTF8("Sem fabricante") : vendor);
-        for (const auto& name : group.second)
-            append_filament(name);
+        bool show = group.first == "generic" || group.first == "bambu lab";
+        for (const auto& name : group.second) {
+            const auto& info = map_filament_items.at(name);
+            if (info.menu_visible || favorite_ids.count(info.filament_id) ||
+                (!selected_filament_id.empty() && info.filament_id == selected_filament_id))
+                show = true;
+        }
+        for (const auto& name : group.second) {
+            if (show && !vendor.empty())
+                append_filament(name, wxString("ams:vendor:") + group.first, vendor);
+            else
+                other.push_back(name);
+        }
     }
+    for (const auto& name : other)
+        append_filament(name, "ams:other", wxString::FromUTF8("Outros"));
 
     int selection_idx = -1;
     if (!selected_filament_id.empty()) {
@@ -1390,6 +1407,7 @@ void AMSMaterialsSetting::Popup(wxString filament, wxString sn, wxString temp_mi
             FilamentInfos filament_infos;
             filament_infos.filament_id = filament_it->filament_id;
             filament_infos.setting_id  = filament_it->setting_id;
+            filament_infos.menu_visible = !filament_it->is_system || filament_it->is_visible;
             filament_infos.vendor = query_filament_vendors.at(alias);
             filament_infos.vendor.Trim(true).Trim(false);
             map_filament_items[alias]  = filament_infos;
