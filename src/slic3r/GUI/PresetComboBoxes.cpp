@@ -84,6 +84,7 @@
     #include <gtk/gtk.h>
 #endif
 
+#include "BaleiaFilamentMenu.hpp"
 namespace Slic3r {
 namespace GUI {
 
@@ -455,9 +456,11 @@ void PresetComboBox::update(std::string select_preset_name)
     if (!presets.front().is_visible)
         set_label_marker(Append(_L("System presets"), wxNullBitmap, DD_ITEM_STYLE_SPLIT_ITEM));
 
+    const BaleiaFilamentMenu master_menu(m_type == Preset::TYPE_FILAMENT);
     for (size_t i = presets.front().is_visible ? 0 : m_collection->num_default_presets(); i < presets.size(); ++i)
     {
         const Preset& preset = presets[i];
+        if (!master_menu.accepts(preset)) continue;
         if (!m_show_all && (!preset.is_visible || !preset.is_compatible))
             continue;
 
@@ -576,6 +579,7 @@ bool PresetComboBox::add_ams_filaments(std::string selected, bool alias_name)
         auto &filaments      = m_collection->get_presets();
 
         int icon_width = 24;
+        const BaleiaFilamentMenu tray_menu;
         for (auto &entry : m_preset_bundle->filament_ams_list) {
             auto &      tray        = entry.second;
             auto  name = tray.opt_string("tray_name", 0u);
@@ -620,6 +624,7 @@ bool PresetComboBox::add_ams_filaments(std::string selected, bool alias_name)
                 BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
                 continue;
             }
+            if (!tray_menu.accepts(*iter)) continue;
             const_cast<Preset&>(*iter).is_visible = true;
             auto color = tray.opt_string("filament_colour", 0u);
             auto multi_color = tray.opt<ConfigOptionStrings>("filament_multi_colour")->values;
@@ -1235,9 +1240,11 @@ void PlaterPresetComboBox::update()
     /*if (!presets.front().is_visible)
         this->set_label_marker(this->Append(separator(L("System presets")), wxNullBitmap));*/
 
+    const BaleiaFilamentMenu master_menu(m_type == Preset::TYPE_FILAMENT);
     for (size_t i = presets.front().is_visible ? 0 : m_collection->num_default_presets(); i < presets.size(); ++i)
     {
         const Preset& preset = presets[i];
+        if (!master_menu.accepts(preset)) continue;
         bool is_selected =  m_type == Preset::TYPE_FILAMENT ?
                             m_preset_bundle->filament_presets[m_filament_idx] == preset.name :
                             // The case, when some physical printer is selected
@@ -1757,9 +1764,11 @@ void TabPresetComboBox::update()
             m_preset_bundle->physical_printers.unselect_printer();
     }
 
+    const BaleiaFilamentMenu master_menu(m_type == Preset::TYPE_FILAMENT);
     for (size_t i = presets.front().is_visible ? 0 : m_collection->num_default_presets(); i < presets.size(); ++i)
     {
         const Preset& preset = presets[i];
+        if (!master_menu.accepts(preset)) continue;
         if (!preset.is_visible || (!show_incompatible && !preset.is_compatible && i != idx_selected))
             continue;
 
@@ -2077,9 +2086,11 @@ void GUI::CalibrateFilamentComboBox::update()
     wxString tooltip;
     const std::deque<Preset>& presets = m_collection->get_presets();
 
+    const GUI::BaleiaFilamentMenu master_menu;
     for (size_t i = presets.front().is_visible ? 0 : m_collection->num_default_presets(); i < presets.size(); ++i)
     {
         const Preset& preset = presets[i];
+        if (!master_menu.accepts(preset)) continue;
         auto display_name = get_preset_name(preset);
         bool          is_selected   = m_selected_preset == &preset;
         if (m_preset_bundle->calibrate_filaments.empty()) {

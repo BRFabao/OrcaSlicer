@@ -78,6 +78,7 @@
 #define FILAMENT_MAX_TEMP       300
 #define FILAMENT_MIN_TEMP       120
 
+#include "BaleiaFilamentMenu.hpp"
 namespace Slic3r { namespace GUI {
 
 wxDEFINE_EVENT(EVT_SELECTED_COLOR, wxCommandEvent);
@@ -1393,8 +1394,10 @@ void AMSMaterialsSetting::Popup(wxString filament, wxString sn, wxString temp_mi
 
     if (preset_bundle) {
         BOOST_LOG_TRIVIAL(trace) << "system_preset_bundle filament number=" << preset_bundle->filaments.size();
+        const BaleiaFilamentMenu menu;
         for (Preset *filament_it : preset_bundle->get_filament_presets_for_machine(
                  printer_model_name(obj->printer_type, preset_bundle), nozzle_diameter_str, obj->is_support_user_preset)) {
+            if (!menu.accepts(*filament_it)) continue;
             if (!filament_id_set.insert(filament_it->filament_id).second)
                 continue;
             const wxString alias = from_u8(preset_bundle->filaments.get_preset_alias(*filament_it, true));
@@ -1669,9 +1672,10 @@ void AMSMaterialsSetting::on_select_filament(wxCommandEvent &evt)
         // halves of the dialog cannot disagree about which filaments this machine can use.
         if (selected_info) {
             const std::string& filament_id = selected_info->filament_id;
+            const BaleiaFilamentMenu menu;
             for (Preset *it : preset_bundle->get_filament_presets_for_machine(
                      printer_model_name(obj->printer_type, preset_bundle), nozzle_diameter_str, obj->is_support_user_preset)) {
-                if (it->filament_id != filament_id)
+                if (!menu.accepts(*it) || it->filament_id != filament_id)
                     continue;
                 // ) if nozzle_temperature_range is found
                 const int variant_index = get_filament_variant_index(*it, nozzle_diameter_str);
