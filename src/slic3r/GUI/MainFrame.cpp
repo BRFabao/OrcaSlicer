@@ -36,6 +36,7 @@
 #include <utility>
 #include "libslic3r/libslic3r.h"
 #include <nlohmann/json.hpp>
+#include <future>
 #include <wx/button.h>
 #include <wx/stattext.h>
 #include <wx/timer.h>
@@ -1508,6 +1509,7 @@ DesignPanel* MainFrame::shown_design_panel() const
 
 namespace baleia_qa {
 nlohmann::json exchange_master(const wxString&, nlohmann::json);
+#include "BaleiaCalibracao33.inc"
 
 static bool combo_pilot()
 {
@@ -4332,6 +4334,12 @@ void MainFrame::init_menubar_as_editor()
     // SoftFever calibrations
 
     // Temperature
+    if (baleia_qa::master33_enabled()) {
+        append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, wxString::FromUTF8("Master de filamentos"), wxString::FromUTF8("Calibrar e enviar medições ao Conn"),
+            [this](wxCommandEvent&) { baleia_qa::show_master33(this); }, "", nullptr,
+            [this]() { return m_plater && m_plater->is_view3D_shown(); }, this);
+        m_topbar->GetCalibMenu()->AppendSeparator();
+    }
     append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Temperature"), _L("Temperature Calibration"),
         [this](wxCommandEvent&) { run_calibration(CalibKind::Temperature); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
@@ -4437,6 +4445,12 @@ void MainFrame::init_menubar_as_editor()
     auto calib_menu = new wxMenu();
 
     // Temperature
+    if (baleia_qa::master33_enabled()) {
+        append_menu_item(calib_menu, wxID_ANY, wxString::FromUTF8("Master de filamentos"), wxString::FromUTF8("Calibrar e enviar medições ao Conn"),
+            [this](wxCommandEvent&) { baleia_qa::show_master33(this); }, "", nullptr,
+            [this]() { return m_plater && m_plater->is_view3D_shown(); }, this);
+        calib_menu->AppendSeparator();
+    }
     append_menu_item(calib_menu, wxID_ANY, _L("Temperature"), _L("Temperature"),
         [this](wxCommandEvent&) { run_calibration(CalibKind::Temperature); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);

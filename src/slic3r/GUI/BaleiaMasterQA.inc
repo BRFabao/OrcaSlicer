@@ -17,7 +17,7 @@ Json exchange_master(const wxString& path, Json request)
     auto body = request.dump();
     if (body.size() > 16384) throw std::runtime_error("size");
     boost::asio::ip::tcp::iostream stream;
-    stream.expires_after(std::chrono::seconds(4));
+    stream.expires_after(std::chrono::seconds(request.value("action",std::string())=="measure33" || request.value("action",std::string())=="master33" || request.value("action",std::string())=="register" ? 60 : 4));
     stream.connect("127.0.0.1", std::to_string(port));
     auto read_exact = [&](size_t n) {
         std::string data(n, '\0');
@@ -45,6 +45,44 @@ Json exchange_master(const wxString& path, Json request)
     return Json::parse(reply);
 }
 
+// Only apply measured fields to the Conn-owned preset for this exact nozzle.
+static bool apply_measured(Preset& preset, const Json& fields)
+{
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        const auto& k = it.key();
+        if (k != "pressure_advance" && k != "filament_flow_ratio" && k != "filament_max_volumetric_speed" &&
+            k != "nozzle_temperature" && k != "nozzle_temperature_initial_layer") return false;
+        auto* opt = preset.config.option(k, true);
+        if (!opt || !opt->deserialize(it.value().get<std::string>())) return false;
+        if (k == "pressure_advance") {
+            auto* enabled = preset.config.option("enable_pressure_advance", true);
+            if (!enabled || !enabled->deserialize("1")) return false;
+        }
+    }
+    return true;
+}
+
+bool update_master_profile(const Json& item)
+{
+    auto& collection = wxGetApp().preset_bundle->filaments;
+    const auto name = item.at("name").get<std::string>() + " @" + item.at("printer").get<std::string>();
+    auto* saved = collection.find_preset(name, false, true);
+    if (!saved || !saved->is_user() || saved->name != name || saved->file.empty() ||
+        saved->filament_id != "P" + calculate_md5(item.at("id").get<std::string>()).substr(0,7)) return false;
+    const bool current = collection.get_selected_preset().name == name;
+    if (current && collection.current_is_dirty()) return false;
+    Preset candidate(*saved);
+    if (!apply_measured(candidate, item.at("confirmed"))) return false;
+    if (candidate.config.diff(saved->config).empty()) return true;
+    const auto* parent = collection.get_preset_parent(*saved);
+    DynamicPrintConfig baseline;
+    if (parent) baseline = parent->config;
+    if (!candidate.save(parent ? &baseline : nullptr)) return false;
+    saved->config = candidate.config;
+    if (current) collection.get_edited_preset().config = candidate.config;
+    return true;
+}
+
 static bool install_profiles(const Json& m)
 {
     auto* bundle = wxGetApp().preset_bundle;
@@ -64,6 +102,12 @@ static bool install_profiles(const Json& m)
         if (!bundle->printers.find_preset(printer)) continue;
         if (auto* old = presets.find_preset(name + " @" + printer)) {
             if (old->filament_id != id || old->is_system) return false;
+            if (item.contains("confirmed") && !item.at("confirmed").empty()) {
+                Json row = item;
+                row["id"] = m.at("id");
+                row["name"] = name;
+                if (!update_master_profile(row)) return false;
+            }
             continue;
         }
         auto* base = presets.find_preset(source);
@@ -77,11 +121,7 @@ static bool install_profiles(const Json& m)
         for (const auto& profile : m.at("profiles")) {
             if (profile.at("printer") != printer || profile.at("variant") != "Direct Drive Standard" ||
                 !profile.contains("confirmed")) continue;
-            const auto& confirmed = profile.at("confirmed");
-            for (auto it = confirmed.begin(); it != confirmed.end(); ++it) {
-                auto* option = base.config.option(it.key(), true);
-                if (!option || !option->deserialize(it.value().get<std::string>())) return false;
-            }
+            if (!apply_measured(base,profile.at("confirmed"))) return false;
         }
         DynamicConfig config;
         config.set_key_value("filament_vendor", new ConfigOptionStrings({vendor}));
@@ -150,7 +190,7 @@ static void build_dialog(wxDialog* dlg, const wxString& path)
     hex->SetMaxLength(7);
     field("Código HEX",hex);
     auto* preview = new wxStaticText(dlg,wxID_ANY,wxEmptyString,wxDefaultPosition,dlg->FromDIP(wxSize(465,53)),wxST_NO_AUTORESIZE);
-    auto* status = new wxStaticText(dlg,wxID_ANY,wxString::FromUTF8("Laboratório local · A base do Orca começa sem calibração."),wxDefaultPosition,dlg->FromDIP(wxSize(465,58)),wxST_NO_AUTORESIZE);
+    auto* status = new wxStaticText(dlg,wxID_ANY,wxString::FromUTF8("O perfil herda a base genérica. Registre os testes em Calibração → Master de filamentos."),wxDefaultPosition,dlg->FromDIP(wxSize(465,58)),wxST_NO_AUTORESIZE);
     auto* save = new wxButton(dlg,wxID_OK,wxString::FromUTF8("Cadastrar filamento"));
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     buttons->AddStretchSpacer();
