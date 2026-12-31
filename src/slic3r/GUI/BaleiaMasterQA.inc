@@ -45,6 +45,34 @@ Json exchange_master(const wxString& path, Json request)
     return Json::parse(reply);
 }
 
+// Cache only the provenance flag, never infer a calibration from the generic K=0.02.
+static std::string master_k_key(const std::string& id, const std::string& preset)
+{
+    return calculate_md5(id + "|" + preset);
+}
+
+void remember_master_k(const std::string& id, const std::string& preset, const Json& fields)
+{
+    auto* cfg = wxGetApp().app_config;
+    if (!cfg || !fields.is_object()) return;
+    const auto key = master_k_key(id, preset);
+    const bool confirmed = fields.contains("pressure_advance") &&
+        fields.at("pressure_advance").is_string() && !fields.at("pressure_advance").get<std::string>().empty();
+    if ((cfg->get("baleia_master_k", key) == "yes") != confirmed)
+        cfg->set("baleia_master_k", key, confirmed ? "yes" : "no");
+}
+
+void observe_master_k(const std::string& source_id, const std::string& preset, const Json& fields)
+{
+    remember_master_k("P" + calculate_md5(source_id).substr(0,7), preset, fields);
+}
+
+bool has_master_k(const std::string& id, const std::string& preset)
+{
+    auto* cfg = wxGetApp().app_config;
+    return cfg && cfg->get("baleia_master_k", master_k_key(id, preset)) == "yes";
+}
+
 // Only apply measured fields to the Conn-owned preset for this exact nozzle.
 static bool apply_measured(Preset& preset, const Json& fields)
 {
@@ -70,16 +98,27 @@ bool update_master_profile(const Json& item)
     if (!saved || !saved->is_user() || saved->name != name || saved->file.empty() ||
         saved->filament_id != "P" + calculate_md5(item.at("id").get<std::string>()).substr(0,7)) return false;
     const bool current = collection.get_selected_preset().name == name;
-    if (current && collection.current_is_dirty()) return false;
+    // Save only the confirmed fields over the clean preset, never the tower overrides.
+    const bool dirty = current && collection.current_is_dirty();
     Preset candidate(*saved);
     if (!apply_measured(candidate, item.at("confirmed"))) return false;
-    if (candidate.config.diff(saved->config).empty()) return true;
+    remember_master_k(saved->filament_id, name, item.at("confirmed"));
+    auto changed = candidate.config.diff(saved->config);
+    const bool save_needed = !changed.empty();
+    if (dirty && item.at("confirmed").contains("pressure_advance")) {
+        changed.push_back("pressure_advance");
+        changed.push_back("enable_pressure_advance");
+    }
     const auto* parent = collection.get_preset_parent(*saved);
     DynamicPrintConfig baseline;
     if (parent) baseline = parent->config;
-    if (!candidate.save(parent ? &baseline : nullptr)) return false;
+    if (save_needed && !candidate.save(parent ? &baseline : nullptr)) return false;
     saved->config = candidate.config;
-    if (current) collection.get_edited_preset().config = candidate.config;
+    if (current) {
+        if (dirty) collection.get_edited_preset().config.apply_only(candidate.config, changed);
+        else collection.get_edited_preset().config = candidate.config;
+        collection.update_dirty();
+    }
     return true;
 }
 
@@ -100,6 +139,7 @@ static bool install_profiles(const Json& m)
         const auto source = item.at("source").get<std::string>();
         if (item.at("variant") != "Direct Drive Standard") continue;
         if (!bundle->printers.find_preset(printer)) continue;
+        remember_master_k(id, name + " @" + printer, item.value("confirmed", Json::object()));
         if (auto* old = presets.find_preset(name + " @" + printer)) {
             if (old->filament_id != id || old->is_system) return false;
             if (item.contains("confirmed") && !item.at("confirmed").empty()) {

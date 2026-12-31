@@ -1,5 +1,6 @@
 // Included in Slic3r::GUI::baleia_qa in MainFrame.cpp.
 bool update_master_profile(const nlohmann::json&);
+void observe_master_k(const std::string&, const std::string&, const nlohmann::json&);
 static bool master33_enabled()
 {
     wxString flag;
@@ -46,6 +47,24 @@ static void show_master33(MainFrame* owner)
             Row result=request({{"action","master33"},{"printer",printer}});
             if (result.is_null()) return;
             auto& items=result.at("items");
+            bool refreshed_k = false;
+            for (const auto& row : items) {
+                const auto name = row.at("name").get<std::string>() + " @" + printer;
+                observe_master_k(row.at("id").get<std::string>(),
+                                 name, row.at("confirmed"));
+                // Older QA builds could leave a confirmed K pending after a test.
+                if (first() == name && row.at("confirmed").contains("pressure_advance")) {
+                    Row sync = row;
+                    sync["printer"] = printer;
+                    sync["confirmed"] = Row{{"pressure_advance", row.at("confirmed").at("pressure_advance")}};
+                    refreshed_k = update_master_profile(sync);
+                }
+            }
+            if (refreshed_k) {
+                owner->update_filament_tab_ui();
+                wxGetApp().sidebar().update_all_preset_comboboxes();
+                wxGetApp().plater()->on_config_change(bundle->full_config());
+            }
             wxDialog dlg(owner,wxID_ANY,tr("Master de filamentos"));
             auto* layout=new wxBoxSizer(wxVERTICAL);
             int gap=dlg.FromDIP(12);

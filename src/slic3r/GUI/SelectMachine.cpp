@@ -3064,7 +3064,7 @@ void SelectMachineDialog::EnableEditing(bool enable)
     /*options*/
     for (auto iter : m_checkbox_list)
     {
-        iter.second->enable(enable);
+        iter.second->enable(enable && !(m_master_k_locked && iter.first == "flow_cali"));
     }
 
     // Grey the best-position "saves X" tip when editing is disabled so an error transition
@@ -3165,6 +3165,12 @@ void SelectMachineDialog::update_option_opts(MachineObject *obj)
             m_checkbox_list["flow_cali"]->update_options(ops_no_auto, _L("This process determines the dynamic flow values to improve overall print quality."));
         }
     }
+    if (m_master_k_locked) {
+        auto* flow = m_checkbox_list.at("flow_cali");
+        flow->setValue("off");
+        flow->enable(false);
+        flow->update_tooltip(wxString::FromUTF8("Calibração automática desligada. Há filamento com fator K confirmado no Master para este modelo e bico."));
+    }
     m_checkbox_list["flow_cali"]->Show(obj->is_support_pa_calibration);
 
     update_options_layout();
@@ -3220,6 +3226,11 @@ void SelectMachineDialog::load_option_vals(MachineObject *obj)
 
     for (auto item : m_checkbox_list) {
         PrintOption       *opt = item.second;
+        if (m_master_k_locked && item.first == "flow_cali") {
+            opt->setValue("off");
+            opt->enable(false);
+            continue;
+        }
         const std::string &val = config->get(obj->printer_type, item.first);
         if (opt->contain_opt(val)) {
             opt->setValue(val);
@@ -3256,6 +3267,7 @@ void SelectMachineDialog::save_option_vals(MachineObject *obj) {
     if (!config) return;
     if (!obj) return;
     for (auto item : m_checkbox_list) {
+        if (m_master_k_locked && item.first == "flow_cali") continue;
         config->set(obj->printer_type, item.first, item.second->getValue());
     }
 }
@@ -3765,13 +3777,13 @@ void SelectMachineDialog::on_send_print()
     m_print_job->set_print_config(
         MachineBedTypeString[0],
         (m_checkbox_list["bed_leveling"]->getValue() == "on"),
-        (m_checkbox_list["flow_cali"]->getValue() == "on"),
+        (!m_master_k_locked && m_checkbox_list["flow_cali"]->getValue() == "on"),
         false,
         timelapse_option,
         true,
         m_ext_change_assist,
         m_checkbox_list["bed_leveling"]->getValueInt(),
-        m_checkbox_list["flow_cali"]->getValueInt(),
+        m_master_k_locked ? 0 : m_checkbox_list["flow_cali"]->getValueInt(),
         m_checkbox_list["nozzle_offset_cali"]->getValueInt(),
         pa_manual_mode
     );
@@ -5470,8 +5482,47 @@ void SelectMachineDialog::on_dpi_changed(const wxRect &suggested_rect)
     Refresh();
 }
 
+namespace baleia_qa {
+bool has_master_k(const std::string&, const std::string&);
+}
+
+// One flow-calibration switch covers the whole job. Protect any calibrated
+// filament actually used, including external spools. No Conn I/O in this dialog.
+bool SelectMachineDialog::plate_has_master_k()
+{
+    wxString flag;
+    if (m_print_type != PrintFromType::FROM_NORMAL ||
+        !wxGetEnv("STUDIO3D_MASTER33", &flag) || flag != "1") return false;
+    auto* bundle = wxGetApp().preset_bundle;
+    if (!bundle || !m_plater) return false;
+    const auto suffix = " @" + bundle->printers.get_edited_preset().name;
+    auto matches = [&](PartPlate* plate) {
+        if (!plate) return false;
+        for (int one_based : plate->get_used_filaments()) {
+            if (one_based < 1 || size_t(one_based) > bundle->filament_presets.size()) continue;
+            const auto& name = bundle->filament_presets[one_based - 1];
+            if (name.size() <= suffix.size() || name.compare(name.size()-suffix.size(), suffix.size(), suffix) != 0) continue;
+            auto* preset = bundle->filaments.find_preset(name, false, true);
+            if (preset && preset->is_user() && preset->name == name &&
+                baleia_qa::has_master_k(preset->filament_id, name)) return true;
+        }
+        return false;
+    };
+    auto& plates = m_plater->get_partplate_list();
+    if (m_print_plate_idx == PLATE_ALL_IDX) {
+        for (int i = 0; i < plates.get_plate_count(); ++i)
+            if (matches(plates.get_plate(i))) return true;
+        return false;
+    }
+    return matches(m_print_plate_idx >= 0 ? plates.get_plate(m_print_plate_idx) : plates.get_curr_plate());
+}
+
 void SelectMachineDialog::set_default()
 {
+    m_master_k_locked = plate_has_master_k();
+    auto* flow = m_checkbox_list.at("flow_cali");
+    flow->enable(!m_master_k_locked);
+    if (m_master_k_locked) flow->setValue("off");
     if (m_print_type == PrintFromType::FROM_NORMAL) {
         m_printer_box->SetDefault(false);
         m_rename_normal_panel->Show(true);

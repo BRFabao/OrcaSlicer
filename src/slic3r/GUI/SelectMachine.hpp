@@ -640,6 +640,8 @@ private:
     void navigate_to_timelapse_page();
 
     // save and restore from config
+    bool m_master_k_locked = false;
+    bool plate_has_master_k();
     void load_option_vals(MachineObject* obj);
     void save_option_vals();
     void save_option_vals(MachineObject *obj);
