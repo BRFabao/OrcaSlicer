@@ -10,6 +10,10 @@
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 
 #include "GUI_App.hpp"
+#include <future>
+#include <ctime>
+#include <map>
+#include <wx/utils.h>
 #include "DeviceErrorDialog.hpp"
 #include "MainFrame.hpp"
 #include "Plater.hpp"
@@ -374,6 +378,51 @@ void sanitizeToUtf8(std::string& str) {
 }
 
 namespace Slic3r {
+
+namespace GUI { namespace baleia_qa {
+nlohmann::json exchange_master(const wxString&, nlohmann::json);
+} }
+
+// Called on the GUI thread for decoded LAN reports only. Never export the raw
+// payload. The existing independent LAN31 observer owns the pilot printer.
+static void relay_baleia_lan(MachineObject& machine, const nlohmann::json& report)
+{
+    try {
+        wxString path, pilot, flag;
+        if (!wxGetEnv("STUDIO3D_FLEET34", &flag) || flag != "1" ||
+            !wxGetEnv("STUDIO3D_BALEIA_QA_SESSION", &path) || path.empty() ||
+            !wxGetEnv("STUDIO3D_SKIP_MACHINE", &pilot) || !machine.is_lan_mode_printer() ||
+            !machine.is_connected() || !report.contains("gcode_state")) return;
+        const auto id = machine.get_dev_id();
+        if (id.size()!=15 || wxString::FromUTF8(id.c_str())==pilot) return;
+        const auto state = report.at("gcode_state").get<std::string>();
+        auto model = machine.get_show_printer_type();
+        if (model=="Bambu Lab A1" || model=="A1") model="N2S";
+        if (model=="Bambu Lab A1 mini" || model=="A1 mini") model="N1";
+        if (model!="N2S" && model!="N1") return;
+        struct Slot {
+            std::string state;
+            std::chrono::steady_clock::time_point last{};
+            std::future<void> sending;
+        };
+        static std::map<std::string,Slot> slots;
+        auto& slot = slots[id];
+        auto now=std::chrono::steady_clock::now();
+        if (slot.sending.valid() && slot.sending.wait_for(std::chrono::seconds(0))!=std::future_status::ready) return;
+        if (slot.state==state && now-slot.last<std::chrono::seconds(20)) return;
+        nlohmann::json packet={{"action","lan34"},{"serial",id},{"model",model},
+            {"name",machine.get_dev_name()},{"state",state},{"at",std::time(nullptr)}};
+        for (const char* key : {"subtask_name","mc_percent","mc_remaining_time","layer_num",
+                                "total_layer_num","nozzle_temper","bed_temper","spd_mag","nozzle_diameter"})
+            if (report.contains(key) && report.at(key).is_primitive()) packet[key]=report.at(key);
+        slot.sending=std::async(std::launch::async,[path,packet]() {
+            try { GUI::baleia_qa::exchange_master(path,packet); }
+            catch (...) { BOOST_LOG_TRIVIAL(warning) << "Baleia: LAN relay unavailable"; }
+        });
+        slot.last=now;
+        slot.state=state;
+    } catch (...) { BOOST_LOG_TRIVIAL(warning) << "Baleia: skipped incomplete LAN sample"; }
+}
 
 /* Common Functions */
 void split_string(std::string s, std::vector<std::string>& v) {
@@ -3586,6 +3635,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 #pragma region print_task
                     if (jj.contains("gcode_state")) {
                         this->set_print_state(jj["gcode_state"].get<std::string>());
+                        if (tunnel=="lan" && !key_field_only) relay_baleia_lan(*this,jj);
                     }
                     if (jj.contains("job_id")) {
                         is_support_wait_sending_finish = true;
