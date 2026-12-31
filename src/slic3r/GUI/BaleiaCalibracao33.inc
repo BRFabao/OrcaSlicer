@@ -91,19 +91,27 @@ static void show_master33(MainFrame* owner)
             const char* keys[]={"nozzle_temperature","filament_flow_ratio","pressure_advance","filament_max_volumetric_speed","nozzle_temperature_initial_layer"};
             const char* titles[]={"Temperatura (°C)","Fluxo (razão)","Fator K","Vazão máxima (mm³/s)","1ª camada (opcional)"};
             const CalibKind tests[]={CalibKind::Temperature,CalibKind::FlowRatio,CalibKind::PressureAdvance,CalibKind::MaxVolumetric};
-            auto* grid=new wxFlexGridSizer(4,gap,gap);
+            auto* grid=new wxFlexGridSizer(6,gap,gap);
             grid->AddGrowableCol(0);
-            for (auto heading:{"Parâmetro","Registrado","Medição","Teste do Orca"}) grid->Add(label(tr(heading)));
+            for (auto heading:{"Parâmetro","Original","Registrado","Em uso","Medição","Teste do Orca"}) grid->Add(label(tr(heading)));
             wxStaticText* current[5]{};
+            wxStaticText* original[5]{};
+            wxStaticText* local[5]{};
             wxTextCtrl* values[5]{};
             wxButton* test[4]{};
             int next=-1;
             for (int i=0;i<5;++i) {
                 grid->Add(label(tr(titles[i])),0,wxALIGN_CENTER_VERTICAL);
+                original[i]=label(tr("—"));
+                original[i]->SetMinSize(dlg.FromDIP(wxSize(78,24)));
+                grid->Add(original[i],0,wxALIGN_CENTER_VERTICAL);
                 current[i]=label(tr("Pendente"));
-                current[i]->SetMinSize(dlg.FromDIP(wxSize(110,24)));
+                current[i]->SetMinSize(dlg.FromDIP(wxSize(92,24)));
                 grid->Add(current[i],0,wxALIGN_CENTER_VERTICAL);
-                values[i]=new wxTextCtrl(&dlg,wxID_ANY,wxEmptyString,wxDefaultPosition,dlg.FromDIP(wxSize(110,30)));
+                local[i]=label(tr("—"));
+                local[i]->SetMinSize(dlg.FromDIP(wxSize(78,24)));
+                grid->Add(local[i],0,wxALIGN_CENTER_VERTICAL);
+                values[i]=new wxTextCtrl(&dlg,wxID_ANY,wxEmptyString,wxDefaultPosition,dlg.FromDIP(wxSize(85,30)));
                 values[i]->SetMaxLength(18);
                 grid->Add(values[i]);
                 if (i==4) {grid->Add(label(tr("Herda do bico")),0,wxALIGN_CENTER_VERTICAL);continue;}
@@ -136,11 +144,34 @@ static void show_master33(MainFrame* owner)
                     !valid?"Escolha um filamento para consultar as medições.":
                     !write?"Somente leitura. Consulte a permissão de publicação no Conn.":
                     !ready?"Para abrir um teste, selecione este perfil como filamento 1 em Preparar.":
-                    "Preencha só o que mediu. Campos vazios mantêm os resultados anteriores."));
+                    "Envie só medições. Passe o mouse em Registrado para ver conta e data.\nEm uso inclui ajustes temporários do teste."));
                 for (int i=0;i<5;++i){
+                    auto display = [&](const Preset* p) -> wxString {
+                        if (!p) return tr("—");
+                        if (i==2) {
+                            const auto* pa=p->config.option("enable_pressure_advance");
+                            if (!pa || pa->serialize().substr(0,1)!="1") return tr("Off");
+                        }
+                        const auto* opt=p->config.option(keys[i]);
+                        if (!opt) return tr("—");
+                        auto raw=opt->serialize();
+                        return from_u8(raw.substr(0,raw.find(',')));
+                    };
+                    const auto* source=valid ? bundle->filaments.find_preset(row.value("source",std::string()),false,true) : nullptr;
+                    const auto* active=ready ? bundle->filaments.find_preset(first(),false,false) : nullptr;
+                    original[i]->SetLabelText(display(source));
+                    local[i]->SetLabelText(display(active));
                     bool known=valid && row.at("confirmed").contains(keys[i]);
                     current[i]->SetLabelText(known?from_u8(row.at("confirmed").at(keys[i]).get<std::string>()):tr(i==4?"Automática":"Pendente"));
                     current[i]->SetForegroundColour(known?wxColour(18,166,118):wxColour(201,130,43));
+                    wxString audit=tr("Sem medição registrada.");
+                    if (known) {
+                        auto by=row.value("confirmedBy",Row::object());
+                        auto when=row.value("confirmedAt",Row::object());
+                        audit=tr("Conta: ")+from_u8(by.value(keys[i],std::string("—")))+
+                              tr("\nData (UTC): ")+from_u8(when.value(keys[i],std::string("—")));
+                    }
+                    current[i]->SetToolTip(audit);
                     values[i]->ChangeValue(wxEmptyString);
                     values[i]->Enable(write);
                     if(i<4)test[i]->Enable(ready);
@@ -151,7 +182,7 @@ static void show_master33(MainFrame* owner)
                     const auto& base=row.at("inherited");
                     details=tr("Base genérica    •    PEI texturizada: ")+from_u8(base.value("textured_plate_temp",std::string("—")))+
                         tr(" °C    •    Mínimo na torre: ")+from_u8(base.value("filament_minimal_purge_on_wipe_tower",std::string("—")))+
-                        tr(" mm³\nPurga automática. A primeira camada acompanha o bico até ser personalizada.");
+                        tr(" mm³\nPurga herdada da base. A primeira camada acompanha o bico até ser personalizada.");
                 }
                 defaults->SetLabelText(details);
             };
@@ -178,7 +209,7 @@ static void show_master33(MainFrame* owner)
                     wxString v=values[i]->GetValue();v.Trim().Trim(false);v.Replace(",",".");
                     if (v.empty())continue;
                     edits[keys[i]]=into_u8(v);
-                    review+="\n"+tr(titles[i])+"   "+v;
+                    review+="\n"+tr(titles[i])+"   "+current[i]->GetLabel()+tr(" → ")+v;
                 }
                 if (edits.empty()){wxMessageBox(tr("Informe uma medição."),tr("Master"),wxOK,&dlg);return;}
                 if(edits.contains(keys[0]) && !edits.contains(keys[4])) {
@@ -214,7 +245,7 @@ static void show_master33(MainFrame* owner)
                 wxGetApp().plater()->on_config_change(bundle->full_config());
             }
             wxMessageBox(tr("Central r")+from_u8(receipt.at("revision").get<std::string>())+
-                tr(applied?" • Perfil atualizado. Confira o fatiamento.":" • Salvo. Perfil local pendente. Revise alterações abertas e reabra a Baleia."),
+                tr(applied?" • Perfil atualizado. Confira o fatiamento.":" • Salvo. Perfil local pendente. Confira o perfil e sincronize antes de imprimir."),
                 tr("Master"),wxOK|wxICON_INFORMATION,owner);
         }
     } catch(const std::exception&){

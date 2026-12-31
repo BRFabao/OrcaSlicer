@@ -16880,6 +16880,81 @@ void Plater::_calib_apply_belt_mode()
     changed_objects(obj_idxs);
 }
 
+// Baleia: remember only deltas introduced by the four native calibration builders.
+// User edits and a changed preset always keep the normal Orca confirmation.
+namespace baleia_qa {
+struct TestDelta {
+    std::string name;
+    DynamicPrintConfig generated;
+    std::vector<std::string> keys;
+
+    void start(PresetCollection& c) {
+        name = c.get_edited_preset().name;
+        generated = c.get_edited_preset().config;
+        keys.clear();
+    }
+    void finish(PresetCollection& c) {
+        const auto& edited = c.get_edited_preset();
+        if (edited.name != name) return;
+        auto prior = generated.diff(c.get_selected_preset().config);
+        for (const auto& key : generated.diff(edited.config)) {
+            if (std::find(prior.begin(), prior.end(), key) == prior.end() &&
+                c.get_selected_preset().config.has(key)) keys.push_back(key);
+        }
+        generated = edited.config;
+    }
+    bool only_test_changes(PresetCollection& c) const {
+        if (!c.current_is_dirty()) return true;
+        if (c.get_edited_preset().name != name) return false;
+        const auto edited_again = generated.diff(c.get_edited_preset().config);
+        for (const auto& key : c.current_dirty_options()) {
+            if (std::find(keys.begin(),keys.end(),key)==keys.end() ||
+                std::find(edited_again.begin(),edited_again.end(),key)!=edited_again.end()) return false;
+        }
+        return true;
+    }
+    void restore(PresetCollection& c) {
+        auto& edited = c.get_edited_preset();
+        if (edited.name != name || keys.empty()) return;
+        auto manual = generated.diff(edited.config);
+        std::vector<std::string> unchanged;
+        for (const auto& k : keys)
+            if (std::find(manual.begin(), manual.end(), k) == manual.end()) unchanged.push_back(k);
+        if (!unchanged.empty()) {
+            edited.config.apply_only(c.get_selected_preset().config, unchanged);
+            c.update_dirty();
+        }
+    }
+};
+struct TestOverrides {
+    TestDelta printer, material, process;
+    bool active = false;
+    void start() {
+        wxString flag;
+        active = wxGetEnv("STUDIO3D_MASTER33", &flag) && flag == "1";
+        if (!active) return;
+        auto& b = *wxGetApp().preset_bundle;
+        printer.start(b.printers); material.start(b.filaments); process.start(b.prints);
+    }
+    void finish() {
+        if (!active) return;
+        auto& b = *wxGetApp().preset_bundle;
+        printer.finish(b.printers); material.finish(b.filaments); process.finish(b.prints);
+    }
+    void restore() {
+        if (!active) return;
+        auto& b = *wxGetApp().preset_bundle;
+        // Never alter an open project before the user has answered a manual-edits prompt.
+        if (!printer.only_test_changes(b.printers) || !material.only_test_changes(b.filaments) ||
+            !process.only_test_changes(b.prints)) { active=false; return; }
+        printer.restore(b.printers); material.restore(b.filaments); process.restore(b.prints);
+        active = false;
+        wxGetApp().load_current_presets(false);
+    }
+};
+static TestOverrides overrides;
+}
+
 void Plater::calib_pa(const Calib_Params& params)
 {
     // ORCA-Belt: PA Line / PA Pattern have the belt plumbing in place
@@ -16896,7 +16971,8 @@ void Plater::calib_pa(const Calib_Params& params)
         }
     }
     const auto calib_pa_name = _L("Pressure Advance Test");
-    new_project(false, false, calib_pa_name);
+    if (new_project(false, false, calib_pa_name) == wxID_CANCEL) return;
+    baleia_qa::overrides.start();
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     auto print_config = &wxGetApp().preset_bundle->prints.get_edited_preset().config;
     auto printer_config = &wxGetApp().preset_bundle->printers.get_edited_preset().config;
@@ -16917,6 +16993,7 @@ void Plater::calib_pa(const Calib_Params& params)
         default: break;
     }
     p->background_process.fff_print()->set_calib_params(params);
+    baleia_qa::overrides.finish();
 }
 
 void Plater::_calib_pa_pattern(const Calib_Params& params)
@@ -17379,8 +17456,8 @@ void Plater::calib_flowrate(bool is_linear, int pass, InfillPattern pattern) {
     } else
         calib_name = wxString::Format(_L("Flowrate Test - Pass%d"), pass);
 
-    if (new_project(false, false, calib_name) == wxID_CANCEL)
-        return;
+    if (new_project(false, false, calib_name) == wxID_CANCEL) return;
+    baleia_qa::overrides.start();
 
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
 
@@ -17411,6 +17488,7 @@ void Plater::calib_flowrate(bool is_linear, int pass, InfillPattern pattern) {
     // Refresh object after scaling
     const std::vector<size_t> object_idx(boost::counting_iterator<size_t>(0), boost::counting_iterator<size_t>(model().objects.size()));
     changed_objects(object_idx);
+    baleia_qa::overrides.finish();
 }
 
 
@@ -17447,7 +17525,8 @@ void Plater::calib_temp(const Calib_Params& params) {
     }
 
     const auto calib_temp_name = _L("Nozzle temperature test");
-    new_project(false, false, calib_temp_name);
+    if (new_project(false, false, calib_temp_name) == wxID_CANCEL) return;
+    baleia_qa::overrides.start();
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (params.mode != CalibMode::Calib_Temp_Tower)
         return;
@@ -17614,6 +17693,7 @@ void Plater::calib_temp(const Calib_Params& params) {
     wxGetApp().get_tab(Preset::TYPE_FILAMENT)->reload_config();
 
     p->background_process.fff_print()->set_calib_params(params);
+    baleia_qa::overrides.finish();
 }
 
 // ORCA-Belt: sectioned temperature test. Each temperature gets its own block
@@ -17720,7 +17800,8 @@ void Plater::_calib_temp_belt_sectioned(const Calib_Params& params, double belt_
 void Plater::calib_max_vol_speed(const Calib_Params& params)
 {
     const auto calib_vol_speed_name = _L("Max volumetric speed test");
-    new_project(false, false, calib_vol_speed_name);
+    if (new_project(false, false, calib_vol_speed_name) == wxID_CANCEL) return;
+    baleia_qa::overrides.start();
     wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     if (params.mode != CalibMode::Calib_Vol_speed_Tower)
         return;
@@ -17797,6 +17878,7 @@ void Plater::calib_max_vol_speed(const Calib_Params& params)
     new_params.step  = params.step / mm3_per_mm;
 
     p->background_process.fff_print()->set_calib_params(new_params);
+    baleia_qa::overrides.finish();
 }
 
 void Plater::calib_retraction(const Calib_Params& params)
@@ -19244,6 +19326,7 @@ void Plater::reset_with_confirm()
 int GUI::Plater::close_with_confirm(std::function<bool(bool)> second_check)
 {
     if (up_to_date(false, false)) {
+        baleia_qa::overrides.restore();
         if (second_check && !second_check(false)) return wxID_CANCEL;
         model().set_backup_path("");
         return wxID_NO;
@@ -19270,6 +19353,7 @@ int GUI::Plater::close_with_confirm(std::function<bool(bool)> second_check)
         }
     }
 
+    baleia_qa::overrides.restore();
     if (second_check && !second_check(result == wxID_YES)) return wxID_CANCEL;
 
     model().set_backup_path("");
